@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-from dataclasses import dataclass
+from collections import deque
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from threading import Event, Lock
+import logging
+from threading import Condition, Event, Lock, Thread
 from time import monotonic
+from typing import Callable
 
+from ..domain.twin import TRACK_POLL_INTERVAL, TrackSample
 from ..infrastructure.config import Subsystem, TrackCommissioningLimits
 from ..infrastructure.probe import ProbeCapture, ProbeStepResult
 from ..infrastructure.protocols import (
@@ -15,6 +19,8 @@ from ..infrastructure.protocols import (
     parse_smc25_poll,
 )
 from ..infrastructure.serial_transport import MotionAuthorization, SerialTransport
+
+_LOG = logging.getLogger(__name__)
 
 
 class TrackError(RuntimeError):
@@ -81,12 +87,16 @@ class TrackController:
     thread while the active operation waits for a controller reply.
     """
 
-    POLL_INTERVAL = 0.25
+    POLL_INTERVAL = TRACK_POLL_INTERVAL
+    OBSERVER_IDLE_TIMEOUT = 2.0
     HOME_SEARCH_STEPS = 170_000  # Approximate full track travel for the timeout.
     HOME_TOLERANCE = 1  # Live VP capture includes a one-step negative reading.
     HOME_AWAY_LIMIT = 200
 
-    def __init__(self, transport: SerialTransport, limits: TrackCommissioningLimits | None = None):
+    def __init__(
+        self, transport: SerialTransport, limits: TrackCommissioningLimits | None = None,
+        observer: Callable[[TrackSample], None] | None = None,
+    ):
         if not transport._targets_track():
             raise ValueError("TrackController requires a TRACK transport")
         self.transport = transport
@@ -106,6 +116,66 @@ class TrackController:
         self._capture_lock = Lock()
         self._capture_started: datetime | None = None
         self._capture_steps: list[ProbeStepResult | None] = []
+        self._observer = observer
+        self._observations: deque[TrackSample] = deque()
+        self._observation_ready = Condition(self._state_lock)
+        self._dispatching = False
+        self._observed = TrackSample(0.0)
+
+    @contextmanager
+    def _operation(self):
+        with self._operation_lock:
+            try:
+                yield
+            except TrackError as exc:
+                self._observe("fault", message=str(exc))
+                raise
+
+    def _observe(self, event: str, **changes) -> None:
+        with self._observation_ready:
+            observer = self._observer
+            if observer is None or (event in {"monitor", "home"} and self._stopped.is_set()):
+                return
+            sample = replace(
+                self._observed, t=monotonic(), event=event, homed=self.homed,
+                refresh_required=self._refresh_required, stop_failed=self.stop_failed, **changes,
+            )
+            self._observed = sample
+            self._observations.append(sample)
+            if self._dispatching:
+                self._observation_ready.notify()
+                return
+            self._dispatching = True
+        # Dispatch separately so a slow observer cannot delay controller polling.
+        try:
+            Thread(target=self._dispatch_observations, args=(observer,), daemon=True).start()
+        except Exception:
+            with self._state_lock:
+                self._dispatching = False
+                self._observations.clear()
+            _LOG.exception("Could not dispatch track observations")
+
+    def _dispatch_observations(self, observer: Callable[[TrackSample], None]) -> None:
+        while True:
+            with self._observation_ready:
+                self._observation_ready.wait_for(
+                    lambda: self._observations or self._observer is None, self.OBSERVER_IDLE_TIMEOUT,
+                )
+                if not self._observations:
+                    self._dispatching = False
+                    return
+                sample = self._observations.popleft()
+            try:
+                observer(sample)
+            except Exception:
+                _LOG.exception("Track observer failed")
+
+    def close_observer(self) -> None:
+        """Discard queued observations and wake the dispatcher for teardown."""
+        with self._observation_ready:
+            self._observer = None
+            self._observations.clear()
+            self._observation_ready.notify()
 
     @property
     def staged_move(self) -> StagedTrackMove | None:
@@ -184,7 +254,11 @@ class TrackController:
         return self._decimal(self._exchange(Commands.verify(code), lines=1))
 
     def _poll(self) -> Smc25PollCode:
-        return parse_smc25_poll(self._exchange(Commands.poll(), lines=1))
+        poll = parse_smc25_poll(self._exchange(Commands.poll(), lines=1))
+        if self._observer is not None:
+            with self._state_lock:
+                self._observed = replace(self._observed, poll_code=poll.name)
+        return poll
 
     def _position(self) -> int:
         # 2G Sample Handler Position.vi and the live SMC25 VP capture.
@@ -201,11 +275,11 @@ class TrackController:
         return TrackIdentity(int(model), self._decimal(revision))
 
     def verify_identity(self) -> TrackIdentity:
-        with self._operation_lock:
+        with self._operation():
             return self._identity()
 
     def read_status(self) -> TrackStatus:
-        with self._operation_lock:
+        with self._operation():
             with self._state_lock:
                 self.last_position = None
             poll = self._poll()
@@ -222,7 +296,16 @@ class TrackController:
                 ):
                     self.last_position = status.position
                     self._refresh_required = False
-            return status
+            hard_limit = poll is Smc25PollCode.HARD_LIMIT
+            fault = hard_limit or poll.value in "1234"
+            self._observe(
+                "fault" if fault else "status", position_steps=status.position,
+                remaining_steps=status.remaining, inputs=status.inputs, max_speed_steps_s=status.profile.max_speed,
+                moving=not hard_limit and (bool(status.remaining) or poll is Smc25PollCode.INDEXING),
+                target_steps=None, direction=0, message=poll.name.lower().replace("_", " ") if fault else "",
+                motion_verified=True,
+            )
+        return status
 
     def profile_commands(self, accel: int, decel: int, base: int, max_speed: int) -> tuple[str, ...]:
         return self._check_profile(TrackProfile(accel, decel, base, max_speed))
@@ -278,7 +361,7 @@ class TrackController:
         authorization: MotionAuthorization,
     ) -> TrackProfile:
         commands = self.profile_commands(accel, decel, base, max_speed)
-        with self._operation_lock:
+        with self._operation():
             self._begin(commands, authorization)
             return self._set_profile(TrackProfile(accel, decel, base, max_speed), authorization)
 
@@ -311,12 +394,12 @@ class TrackController:
     def stage_relative_move(
         self, steps: int, direction: int | str, *, authorization: MotionAuthorization,
     ) -> StagedTrackMove:
-        with self._operation_lock:
+        with self._operation():
             return self._stage_relative(steps, direction, authorization)
 
     def stage_absolute_move(self, position: int, *, authorization: MotionAuthorization) -> StagedTrackMove:
         """Stage a home-referenced target as a bounded, VN-verifiable move."""
-        with self._operation_lock:
+        with self._operation():
             if not self.homed:
                 raise TrackError(6509, "establish home in this session before staging an absolute target")
             encode_smc25_position(position)
@@ -324,7 +407,7 @@ class TrackController:
             return self._stage_relative(abs(delta), "+" if delta > 0 else "-", authorization)
 
     def go(self, *, authorization: MotionAuthorization) -> TrackMotion:
-        with self._operation_lock:
+        with self._operation():
             with self._state_lock:
                 staged = self.staged_move
                 self._staged_move = None
@@ -335,8 +418,12 @@ class TrackController:
             self._check_profile(profile)
             if self._verify("N") != staged.steps:
                 raise TrackError(6502, "VN changed after staging")
-            target = self._position() + staged.signed_steps
-            return self._move(Commands.go(), staged.steps / profile.base, authorization, target=target)
+            start_position = self._position()
+            target = start_position + staged.signed_steps
+            return self._move(
+                Commands.go(), staged.steps / profile.base, authorization, target=target,
+                start_position=start_position, direction=staged.direction, max_speed=profile.max_speed,
+            )
 
     def _home_profile(self) -> TrackProfile:
         # Find Home Switch.vi uses A10/D10 and velocity 1000. Commissioning
@@ -351,7 +438,7 @@ class TrackController:
         self, mode: int = 1, *, direction: int | str = "-", allow_positive: bool = False,
         authorization: MotionAuthorization,
     ) -> TrackMotion:
-        with self._operation_lock:
+        with self._operation():
             commands = self.home_commands(mode, direction=direction)
             home_direction = commands[-2]
             if home_direction == "+" and allow_positive is not True:
@@ -366,12 +453,13 @@ class TrackController:
             start_position = self._position()
             result = self._move(
                 commands[-1], self.HOME_SEARCH_STEPS / profile.max_speed, authorization,
-                home_start=start_position, home_direction=home_direction,
+                start_position=start_position, direction=home_direction, max_speed=profile.max_speed,
             )
             with self._state_lock:
                 if self._stopped.is_set():
                     raise TrackStopped("Track stopped by the operator")
                 self._homed = mode == 1
+            self._observe("home", moving=False, remaining_steps=result.remaining, direction=0, message="")
             return result
 
     def _check_poll(self, poll: Smc25PollCode) -> None:
@@ -391,12 +479,22 @@ class TrackController:
 
     def _move(
         self, command: str, estimated_seconds: float, authorization: MotionAuthorization,
-        *, target: int | None = None, home_start: int | None = None, home_direction: str = "-",
+        *, start_position: int, direction: str, max_speed: int, target: int | None = None,
     ) -> TrackMotion:
         self.last_motion = None
         try:
             self._exchange(command, authorization=authorization)
-            result = self._monitor(monotonic() + estimated_seconds * 3 + 5, target, home_start, home_direction)
+            deadline = monotonic() + estimated_seconds * 3 + 5
+            self._observe(
+                "home" if target is None else "monitor", position_steps=start_position, target_steps=target,
+                remaining_steps=None, inputs=None, direction=1 if direction == "+" else -1,
+                max_speed_steps_s=max_speed, moving=True, motion_verified=False,
+                message="Seeking home switch" if target is None else "",
+            )
+            result = self._monitor(
+                deadline, target,
+                start_position if target is None else None, direction,
+            )
             with self._state_lock:
                 if self._stopped.is_set():
                     raise TrackStopped("Track stopped by the operator")
@@ -434,12 +532,20 @@ class TrackController:
                 away_steps = -displacement if home_direction == "+" else displacement
                 if away_steps > self.HOME_AWAY_LIMIT:
                     self._invalidate_reference()
+                    if self._observer is not None:
+                        with self._state_lock:
+                            self._observed = replace(self._observed, position_steps=position)
                     raise TrackError(6507, f"moving away from home (VP {home_start} to {position})")
             motion = TrackMotion(poll, position, self._verify("G"))
             self.last_motion = motion
             if self._stopped.is_set():
                 raise TrackStopped("Track stopped by the operator")
             completion_seen |= poll is Smc25PollCode.MOVE_COMPLETE
+            self._observe(
+                "home" if home_start is not None else "monitor", position_steps=motion.position,
+                remaining_steps=motion.remaining if home_start is None else None,
+                moving=bool(motion.remaining) or poll is Smc25PollCode.INDEXING, motion_verified=True,
+            )
             if motion.remaining == 0 and poll is not Smc25PollCode.INDEXING:
                 if target is not None and (completion_seen or motion.position == target):
                     return motion
@@ -457,18 +563,27 @@ class TrackController:
             self._staged_move = None
             self._homed = False
             self.last_position = None
+        error = None
         try:
             with self._stop_lock:
                 try:
                     self._exchange(command)
-                except Exception:
+                except Exception as exc:
                     self.stop_failed = True
+                    error = exc
                     raise
                 else:
                     self.stop_failed = False
         finally:
             with self._state_lock:
                 self._stops_pending -= 1
+            if error is not None:
+                self._observe("fault", message=f"Track stop write failed: {error}", motion_verified=False)
+            else:
+                self._observe(
+                    "stopped", moving=False, target_steps=None, remaining_steps=None, inputs=None, direction=0,
+                    motion_verified=False, message="Stop sent. Position is the last observed VP.",
+                )
 
     def stop(self) -> None:
         self._stop(Commands.stop())

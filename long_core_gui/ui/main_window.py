@@ -15,11 +15,14 @@ from PySide6.QtWidgets import (
 
 from ..domain import Action, ActionBuilder, HomingPolicy, QueuePlan, QueueStep
 from ..infrastructure import ApplicationConfig
-from ..services import RunEngine, WorkspaceRepository
+from ..services.run_engine import RunEngine
+from ..services.storage import WorkspaceRepository
+from ..services.twin_feed import InstrumentStateStore
 from .data_page import DataPage
 from .widgets import GlassCanvas, HeaderUpdateButton
 from .commissioning import CommissioningPage
 from .pages import InstrumentsPage, LogsPage, OverviewPage, PlotsPage, QueuePage, RunPage
+from .twin import InstrumentTwinPage
 
 
 class MainWindow(QMainWindow):
@@ -32,7 +35,8 @@ class MainWindow(QMainWindow):
         self.events: list[str] = []
         self._close_pending = False
         self._run_record = None
-        self.engine = RunEngine(self)
+        self.instrument_state = InstrumentStateStore(config.track_geometry)
+        self.engine = RunEngine(self, self.instrument_state, config.simulation_speed)
         self.engine.action_started.connect(self._on_action)
         self.engine.measurement_ready.connect(self._on_measurement)
         self.engine.progress_changed.connect(self._on_progress)
@@ -53,7 +57,7 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = GlassCanvas(); shell = QHBoxLayout(central); shell.setContentsMargins(14, 14, 14, 14); shell.setSpacing(14)
         sidebar = QFrame(); sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(248)
-        nav = QVBoxLayout(sidebar); nav.setContentsMargins(18, 24, 18, 20); nav.setSpacing(7)
+        nav = QVBoxLayout(sidebar); nav.setContentsMargins(18, 18, 18, 16); nav.setSpacing(5)
 
         brand_row = QHBoxLayout(); brand_row.setSpacing(12)
         brand_mark = QLabel("LC"); brand_mark.setObjectName("brandMark"); brand_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -62,23 +66,23 @@ class MainWindow(QMainWindow):
         caption = QLabel("PALEOMAGNETIC LAB"); caption.setObjectName("brandCaption")
         brand_copy.addWidget(brand); brand_copy.addWidget(caption)
         brand_row.addWidget(brand_mark); brand_row.addLayout(brand_copy, 1)
-        nav.addLayout(brand_row); nav.addSpacing(25)
+        nav.addLayout(brand_row); nav.addSpacing(16)
 
         self.stack = QStackedWidget()
         self.pages = {
             "Overview": OverviewPage(self), "Queue": QueuePage(self), "Run": RunPage(self),
-            "Plots": PlotsPage(self), "Run data": DataPage(self), "Instruments": InstrumentsPage(self),
-            "Commissioning": CommissioningPage(self), "Logs": LogsPage(self),
+            "Twin": InstrumentTwinPage(self), "Plots": PlotsPage(self), "Run data": DataPage(self),
+            "Instruments": InstrumentsPage(self), "Commissioning": CommissioningPage(self), "Logs": LogsPage(self),
         }
         self.nav_buttons: dict[str, QPushButton] = {}
         workspace_label = QLabel("WORKSPACE"); workspace_label.setObjectName("navSection")
         nav.addWidget(workspace_label)
-        for name in ("Overview", "Queue", "Run", "Plots", "Run data"):
+        for name in ("Overview", "Queue", "Run", "Twin", "Plots", "Run data"):
             page = self.pages[name]
             control = QPushButton(name); control.setCheckable(True); control.setProperty("kind", "nav")
             control.clicked.connect(lambda checked=False, target=name: self.show_page(target))
             nav.addWidget(control); self.nav_buttons[name] = control; self.stack.addWidget(page)
-        nav.addSpacing(17)
+        nav.addSpacing(12)
         system_label = QLabel("SYSTEM"); system_label.setObjectName("navSection")
         nav.addWidget(system_label)
         for name in ("Instruments", "Commissioning", "Logs"):
@@ -89,7 +93,7 @@ class MainWindow(QMainWindow):
         nav.addStretch()
 
         safety_card = QFrame(); safety_card.setObjectName("sidebarSafety")
-        safety_layout = QVBoxLayout(safety_card); safety_layout.setSpacing(3)
+        safety_layout = QVBoxLayout(safety_card); safety_layout.setContentsMargins(12, 10, 12, 10); safety_layout.setSpacing(3)
         safety_title = QLabel("PORT SAFETY LOCK"); safety_title.setObjectName("sidebarSafetyTitle")
         safety = QLabel(
             "Enabled by operator" if self.config.hardware_enabled
@@ -221,6 +225,9 @@ class MainWindow(QMainWindow):
             self.engine.abort()
 
     def _on_action(self, current: int, total: int, action: Action) -> None:
+        self.instrument_state.publish_queue(
+            expected_action=current, action_index=current, action_total=total, sample_id=action.sample_id,
+        )
         self.log_event(f"Action {current}/{total}: {action.opcode.value} ({action.sample_id or 'queue'})")
 
     def _on_measurement(self, record: dict[str, object]) -> None:
@@ -229,9 +236,11 @@ class MainWindow(QMainWindow):
         self.pages["Overview"].refresh()
 
     def _on_progress(self, current: int, total: int) -> None:
+        self.instrument_state.publish_queue(expected_action=current, completed_actions=current)
         self.pages["Run"].progress.setValue(round(current * 100 / total))
 
     def _on_state(self, state: str, message: str) -> None:
+        self.instrument_state.publish_queue(run_state=state)
         page: RunPage = self.pages["Run"]
         page.state.setText(state); page.detail.setText(message); page.pause.setText("Resume" if state == "Paused" else "Pause")
         self.log_event(message); self.refresh_all()
@@ -240,6 +249,7 @@ class MainWindow(QMainWindow):
         self.log_event(message, logging.ERROR); QMessageBox.critical(self, "Run failed", message)
 
     def _on_finished(self, state: str) -> None:
+        self.instrument_state.publish_queue(run_state=state)
         self.pages["Run"].state.setText(state)
         self.pages["Run"].detail.setText(f"Simulation {state.lower()}")
         if self._run_record:

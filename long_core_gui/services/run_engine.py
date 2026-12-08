@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from math import isfinite
 import random
 import threading
 import time
@@ -9,7 +10,30 @@ from uuid import uuid4
 from datetime import datetime, timezone
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
-from ..domain import (Action, ActionOpcode, SampleMetadata, VectorMeasurementResult, calculate_coordinate_results, vector_properties)
+from ..domain import (Action, ActionOpcode, MoveTarget, SampleMetadata, VectorMeasurementResult, calculate_coordinate_results, vector_properties)
+from ..domain.twin import Provenance, QueueProgress
+from .simulated_instrument import SimulatedInstrument
+from .twin_feed import InstrumentStateStore
+
+
+def _queue_lines(actions: tuple[Action, ...]) -> tuple[tuple[int, ...], int]:
+    """ActionBuilder emits one Load per line, even for repeated sample IDs."""
+    total = sum(action.move_target is MoveTarget.LOAD for action in actions)
+    indices = []
+    line = 0
+    previous_sample = None
+    for action in actions:
+        if total:
+            if action.move_target is MoveTarget.LOAD:
+                line += 1
+            index = line + 1 if action.move_target is MoveTarget.HOME and action.sample_id is not None else line
+            indices.append(min(total, index))
+        else:
+            if action.sample_id is not None and previous_sample != action.sample_id:
+                line += 1
+                previous_sample = action.sample_id
+            indices.append(line)
+    return tuple(indices), total or line
 
 
 class _RunWorker(QObject):
@@ -21,13 +45,19 @@ class _RunWorker(QObject):
     failed = Signal(str)
     finished = Signal(str)
 
-    def __init__(self, actions: tuple[Action, ...], run_id: str = "") -> None:
+    def __init__(
+        self, actions: tuple[Action, ...], run_id: str = "",
+        state_store: InstrumentStateStore | None = None, simulation_speed: float = 10.0,
+    ) -> None:
         super().__init__()
         self.actions = actions
         self.run_id = run_id
         self._abort = threading.Event()
         self._pause = threading.Event()
         self._pause.set()
+        self.state_store = state_store
+        self.simulation_speed = simulation_speed if state_store is not None else 1.0
+        self.instrument: SimulatedInstrument | None = None
 
     def _wait(self, seconds: float = 0.0) -> bool:
         """Count only unpaused time; recheck abort after every blocking wait."""
@@ -35,10 +65,14 @@ class _RunWorker(QObject):
         while True:
             if self._abort.is_set():
                 return False
+            if self.instrument is not None and not self._pause.is_set():
+                self.instrument.hold_motion()
             if not self._pause.wait(0.025):
                 continue
             if self._abort.is_set():
                 return False
+            if self.instrument is not None:
+                self.instrument.resume_motion()
             if remaining <= 0:
                 return True
             start = time.monotonic()
@@ -49,37 +83,75 @@ class _RunWorker(QObject):
 
     @Slot()
     def run(self) -> None:
+        terminal = "Failed"
         try:
-            total = len(self.actions)
-            for index, action in enumerate(self.actions, start=1):
-                if not self._wait():
-                    self.finished.emit("Aborted")
-                    return
-                self.action_started.emit(index, total, action)
-                if action.opcode in (ActionOpcode.SQUID_DAQ, ActionOpcode.MS_DAQ):
-                    params = action.parameters
-                    positions = params.get("positions_mm") or (None,)
-                    role = action.daq_type.value.lower()
-                    count = (params.get("readings_per_position") or 1) if params.get("mode") == "Discrete" else (params.get(f"{role}_samples") or 1)
-                    for position in positions:
-                        for reading in range(count):
-                            if not self._wait(0.015):
-                                self.finished.emit("Aborted")
-                                return
-                            record = self._simulate(action, index, position, reading)
-                            record.update(run_id=self.run_id, timestamp=datetime.now(timezone.utc).isoformat())
-                            self.measurement_ready.emit(record)
-                if action.opcode is ActionOpcode.SAVE:
-                    self.checkpoint.emit()
-                duration = float(action.value or 0) if action.opcode is ActionOpcode.PAUSE else 0.09
-                if not self._wait(duration):
-                    self.finished.emit("Aborted")
-                    return
-                self.progress_changed.emit(index, total)
-            self.finished.emit("Completed")
+            if self.state_store is not None:
+                self.instrument = SimulatedInstrument(self.state_store, self._wait, self.simulation_speed)
+                self.instrument.begin()
+            terminal = "Completed" if self._run_actions() else "Aborted"
         except Exception as exc:
             self.failed.emit(str(exc))
-            self.finished.emit("Failed")
+        finally:
+            if self.instrument is not None:
+                self.instrument.finish()
+            self.finished.emit(terminal)
+
+    def _run_actions(self) -> bool:
+        total = len(self.actions)
+        lines, line_total = _queue_lines(self.actions) if self.instrument else ((), 0)
+        for index, action in enumerate(self.actions, start=1):
+            if not self._wait():
+                return False
+            if self.instrument:
+                self.state_store.publish_queue(
+                    queue_line_index=lines[index - 1], queue_line_total=line_total,
+                    sample_id=action.sample_id, action_index=index, action_total=total,
+                    axis=action.axis.value if action.axis else None, daq_type=None, daq_index=0, daq_total=0,
+                    action_name="", program_state="",
+                )
+            self.action_started.emit(index, total, action)
+            if action.opcode in (ActionOpcode.SQUID_DAQ, ActionOpcode.MS_DAQ):
+                if not self._measure(action, index):
+                    return False
+            elif self.instrument:
+                next_action = self.actions[index] if index < total else None
+                previous_action = self.actions[index - 2] if index > 1 else None
+                if not self.instrument.execute(action, next_action, previous_action=previous_action):
+                    return False
+            if action.opcode is ActionOpcode.SAVE:
+                self.checkpoint.emit()
+            duration = float(action.value or 0) if action.opcode is ActionOpcode.PAUSE else 0.09
+            if not self._wait(duration / self.simulation_speed):
+                return False
+            if self.instrument:
+                self.state_store.publish_queue(completed_actions=index)
+            self.progress_changed.emit(index, total)
+        return True
+
+    def _measure(self, action: Action, index: int) -> bool:
+        params = action.parameters
+        positions = params.get("positions_mm") or (None,)
+        role = action.daq_type.value.lower()
+        count = (params.get("readings_per_position") or 1) if params.get("mode") == "Discrete" else (params.get(f"{role}_samples") or 1)
+        # The commissioning capture documented in AGENTS.md takes about 2.8 s
+        # per SQUID vector. Keep the legacy fast worker timing without a twin.
+        reading_seconds = 2.8 if self.instrument and action.opcode is ActionOpcode.SQUID_DAQ else 0.015
+        for position_index, position in enumerate(positions):
+            for reading in range(count):
+                if self.instrument and not self.instrument.daq_position(
+                    action, position, position_index * count + reading + 1, len(positions) * count,
+                ):
+                    return False
+                if not self._wait(reading_seconds / self.simulation_speed):
+                    return False
+                record = self._simulate(action, index, position, reading)
+                record.update(run_id=self.run_id, timestamp=datetime.now(timezone.utc).isoformat())
+                if self.instrument:
+                    self.instrument.daq_reading(action, record)
+                self.measurement_ready.emit(record)
+        if self.instrument:
+            self.instrument.daq_done(action)
+        return True
 
     def pause(self) -> None:
         self._pause.clear()
@@ -122,8 +194,17 @@ class RunEngine(QObject):
     failed = Signal(str)
     finished = Signal(str)
 
-    def __init__(self, parent: QObject | None = None) -> None:
+    def __init__(
+        self, parent: QObject | None = None, state_store: InstrumentStateStore | None = None,
+        simulation_speed: float = 10.0,
+    ) -> None:
         super().__init__(parent)
+        if state_store is not None and (
+            type(simulation_speed) not in (int, float) or not isfinite(simulation_speed) or simulation_speed <= 0
+        ):
+            raise ValueError("simulation_speed must be finite and positive")
+        self._state_store = state_store
+        self._simulation_speed = simulation_speed
         self.state = "Idle"
         self.run_id = ""
         self._thread = None
@@ -142,7 +223,7 @@ class RunEngine(QObject):
         self.run_id = uuid4().hex
         self._terminal_state = "Failed"
         thread = QThread(self)
-        worker = _RunWorker(actions, self.run_id)
+        worker = _RunWorker(actions, self.run_id, self._state_store, self._simulation_speed)
         self._thread, self._worker = thread, worker
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -156,6 +237,10 @@ class RunEngine(QObject):
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(self._cleanup)
         thread.finished.connect(thread.deleteLater)
+        if self._state_store is not None:
+            self._state_store.publish_queue(QueueProgress(
+                run_state="Running", action_total=len(actions), provenance=Provenance.SIMULATED,
+            ))
         self._set_state("Running", "Executing simulated action plan")
         thread.start()
 
@@ -177,6 +262,8 @@ class RunEngine(QObject):
     @Slot(str, str)
     def _set_state(self, state: str, message: str) -> None:
         self.state = state
+        if self._state_store is not None:
+            self._state_store.publish_queue(run_state=state)
         self.state_changed.emit(state, message)
 
     @Slot(str)
@@ -188,4 +275,7 @@ class RunEngine(QObject):
         self._worker = None
         self._thread = None
         self.state = self._terminal_state
+        if self._state_store is not None:
+            program = {"Completed": "Done", "Aborted": "ABORT", "Failed": "Failed"}[self.state]
+            self._state_store.publish_queue(run_state=self.state, program_state=program)
         self.finished.emit(self.state)

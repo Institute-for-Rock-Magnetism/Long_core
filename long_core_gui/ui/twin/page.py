@@ -1,0 +1,663 @@
+"""Display-only Instrument Twin page for the 2G long-core magnetometer."""
+
+from __future__ import annotations
+
+import time
+from typing import TYPE_CHECKING, Callable
+
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QLayoutItem,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ...domain.twin import (
+    Alarm,
+    CoilState,
+    InstrumentState,
+    Provenance,
+    TrackReadout,
+    track_readout,
+)
+from ..widgets import glass_shadow
+from .formatting import (
+    coils_provenance,
+    format_age,
+    format_cm,
+    format_coil_amplitude,
+    format_playback,
+    format_squid_lock,
+    format_squid_value,
+    format_track_telemetry,
+    summarize_squid_setting,
+)
+from .schematic import TrackSchematic
+
+if TYPE_CHECKING:
+    from .main_window import MainWindow
+
+
+class _FlowLayout(QLayout):
+    """Wrapping horizontal layout so alarm chips never clip or scroll horizontally."""
+
+    def __init__(self, parent: QWidget | None = None, spacing: int = 6) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._spacing = spacing
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, width, 0), dry_run=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, dry_run=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        return size + QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+
+    def _do_layout(self, rect: QRect, *, dry_run: bool) -> int:
+        margins = self.contentsMargins()
+        area = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
+        x = area.x()
+        y = area.y()
+        line_h = 0
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._spacing
+            if next_x - self._spacing > area.right() and line_h > 0:
+                x = area.x()
+                y = y + line_h + self._spacing
+                next_x = x + hint.width() + self._spacing
+                line_h = 0
+            if not dry_run:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y() + margins.bottom()
+
+
+def _repolish(widget: QWidget) -> None:
+    style = widget.style()
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
+
+
+def _set_prop(widget: QWidget, name: str, value: str) -> None:
+    if widget.property(name) != value:
+        widget.setProperty(name, value)
+        _repolish(widget)
+
+
+def _set_text(label: QLabel, text: str) -> None:
+    if label.text() != text:
+        label.setText(text)
+
+
+def _make_pill(text: str = "—", kind: str = "neutral") -> QLabel:
+    pill = QLabel(text)
+    pill.setObjectName("twinPill")
+    pill.setProperty("kind", kind)
+    pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+    return pill
+
+
+class InstrumentTwinPage(QWidget):
+    """Read-only, display-only animated digital twin of the 2G long-core instrument."""
+
+    def __init__(
+        self,
+        window: "MainWindow",
+        now_provider: Callable[[], float] = time.monotonic,
+    ) -> None:
+        super().__init__()
+        self.window = window
+        self._store = window.instrument_state
+        self._now_provider = now_provider
+        self._alarm_signature: tuple[tuple[str, str, str], ...] | None = None
+        self._last_synced_version: int | None = None
+        self._last_synced_at: float | None = None
+        self._label_sync_count: int = 0
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._on_tick)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
+
+        # 1. Header row: title + subtitle on left, 2x2 provenance chips on right
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(1)
+        title = QLabel("Instrument twin")
+        title.setObjectName("twinTitle")
+        subtitle = QLabel("Display only · sends no commands")
+        subtitle.setObjectName("twinSubtitle")
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
+        header.addLayout(title_box)
+        header.addStretch(1)
+
+        chips_grid = QGridLayout()
+        chips_grid.setContentsMargins(0, 0, 0, 0)
+        chips_grid.setHorizontalSpacing(6)
+        chips_grid.setVerticalSpacing(4)
+        self._prov_chips: dict[str, QLabel] = {}
+        for idx, name in enumerate(("Track", "SQUID", "Coils", "Queue")):
+            chip = QLabel(f"{name}: NO DATA")
+            chip.setObjectName("twinProvChip")
+            chip.setProperty("state", "none")
+            chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._prov_chips[name] = chip
+            chips_grid.addWidget(chip, idx // 2, idx % 2)
+        header.addLayout(chips_grid)
+        root.addLayout(header)
+
+        # 2. Hero schematic card (~45% height)
+        schematic_card = QFrame()
+        schematic_card.setObjectName("twinSchematicCard")
+        glass_shadow(schematic_card)
+        schematic_layout = QVBoxLayout(schematic_card)
+        schematic_layout.setContentsMargins(8, 6, 8, 6)
+        self.schematic = TrackSchematic(self._store, now_provider=self._now_provider)
+        schematic_layout.addWidget(self.schematic)
+        root.addWidget(schematic_card, 5)
+
+        # 3. Four glass readout cards (physical units first)
+        cards_row = QGridLayout()
+        cards_row.setContentsMargins(0, 0, 0, 0)
+        cards_row.setHorizontalSpacing(10)
+        cards_row.setVerticalSpacing(8)
+        self._track_card = self._build_track_card()
+        self._coils_card = self._build_coils_card()
+        self._squid_card = self._build_squid_card()
+        self._queue_card = self._build_queue_card()
+        for col, (card, stretch) in enumerate((
+            (self._track_card, 11),
+            (self._coils_card, 10),
+            (self._squid_card, 11),
+            (self._queue_card, 10),
+        )):
+            cards_row.addWidget(card, 0, col)
+            cards_row.setColumnStretch(col, stretch)
+        root.addLayout(cards_row, 4)
+
+        # 4. Alarm bar
+        self._alarm_bar = QFrame()
+        self._alarm_bar.setObjectName("twinAlarmBar")
+        glass_shadow(self._alarm_bar)
+        self._alarm_flow = _FlowLayout(self._alarm_bar, spacing=6)
+        self._alarm_flow.setContentsMargins(12, 7, 12, 7)
+        root.addWidget(self._alarm_bar)
+
+        self.refresh()
+
+    def set_now_provider(self, provider: Callable[[], float]) -> None:
+        self._now_provider = provider
+        self.schematic.set_now_provider(provider)
+        self.refresh()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.refresh()
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        if self._timer.isActive():
+            self._timer.stop()
+        super().hideEvent(event)
+
+    def _on_tick(self) -> None:
+        self.schematic.update()
+        now = self._now_provider()
+        snap = self._store.snapshot(now)
+        if (
+            snap.version != self._last_synced_version
+            or self._last_synced_at is None
+            or abs(now - self._last_synced_at) >= 1.0
+        ):
+            self._sync_snapshot(snap, now)
+
+    def refresh(self) -> None:
+        self._sync_from_store()
+        self.schematic.update()
+
+    # ---------- Card builders ----------
+
+    def _make_card(self, title: str, tone: str) -> tuple[QFrame, QVBoxLayout, QHBoxLayout]:
+        card = QFrame()
+        card.setObjectName("twinCard")
+        card.setProperty("tone", tone)
+        card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        glass_shadow(card)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(5)
+        head = QHBoxLayout()
+        head.setSpacing(4)
+        eyebrow = QLabel(title.upper())
+        eyebrow.setObjectName("eyebrow")
+        head.addWidget(eyebrow)
+        head.addStretch(1)
+        layout.addLayout(head)
+        return card, layout, head
+
+    def _build_track_card(self) -> QFrame:
+        card, layout, head = self._make_card("Track", "teal")
+        self._track_uncal_pill = _make_pill("UNCAL", "uncal")
+        self._track_homed_pill = _make_pill("NOT HOMED", "warn")
+        head.addWidget(self._track_uncal_pill)
+        head.addWidget(self._track_homed_pill)
+
+        self._track_pos = QLabel("—")
+        self._track_pos.setObjectName("twinHeroValue")
+        layout.addWidget(self._track_pos)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(2)
+        self._track_speed = self._add_kv(grid, 0, "Speed")
+        self._track_rem = self._add_kv(grid, 1, "Remaining")
+        self._track_near = self._add_kv(grid, 2, "Nearest")
+        layout.addLayout(grid)
+
+        layout.addStretch(1)
+        self._track_steps = QLabel("VP — · VG — · — st/s")
+        self._track_steps.setObjectName("twinSecondary")
+        self._track_steps.setWordWrap(True)
+        layout.addWidget(self._track_steps)
+        return card
+
+    def _build_coils_card(self) -> QFrame:
+        card, layout, _ = self._make_card("Coils · AF / ARM / IRM", "rust")
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 2, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+        grid.setColumnStretch(2, 1)
+
+        self._coil_rows: dict[str, tuple[QLabel, QLabel]] = {}
+        for row, kind in enumerate(("AF", "ARM", "IRM")):
+            name_lbl = QLabel(kind)
+            name_lbl.setObjectName("twinValStrong")
+            status_pill = _make_pill("—", "neutral")
+            detail_lbl = QLabel("—")
+            detail_lbl.setObjectName("twinVal")
+            detail_lbl.setWordWrap(True)
+            grid.addWidget(name_lbl, row, 0, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(status_pill, row, 1, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(detail_lbl, row, 2, Qt.AlignmentFlag.AlignTop)
+            self._coil_rows[kind] = (status_pill, detail_lbl)
+        layout.addLayout(grid)
+
+        layout.addStretch(1)
+        self._coil_note = QLabel("")
+        self._coil_note.setObjectName("twinNote")
+        self._coil_note.setWordWrap(True)
+        layout.addWidget(self._coil_note)
+        return card
+
+    def _build_squid_card(self) -> QFrame:
+        card, layout, head = self._make_card("SQUID", "teal")
+        self._squid_status_pill = _make_pill("—", "neutral")
+        head.addWidget(self._squid_status_pill)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 2, 0, 0)
+        grid.setHorizontalSpacing(5)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(1, 1)
+
+        self._squid_rows: dict[str, tuple[QLabel, QLabel, QLabel]] = {}
+        for row, axis in enumerate(("x", "y", "z")):
+            ax_lbl = QLabel(axis.upper())
+            ax_lbl.setObjectName("twinValStrong")
+            val_lbl = QLabel("—")
+            val_lbl.setObjectName("twinMono")
+            lock_pill = _make_pill("—", "neutral")
+            fj_lbl = QLabel("—")
+            fj_lbl.setObjectName("twinPill")
+            fj_lbl.setProperty("kind", "neutral")
+            grid.addWidget(ax_lbl, row, 0)
+            grid.addWidget(val_lbl, row, 1)
+            grid.addWidget(lock_pill, row, 2)
+            grid.addWidget(fj_lbl, row, 3)
+            self._squid_rows[axis] = (val_lbl, lock_pill, fj_lbl)
+        layout.addLayout(grid)
+
+        layout.addStretch(1)
+        self._squid_meta = QLabel("Range — · Filter — · Slew —")
+        self._squid_meta.setObjectName("twinNote")
+        self._squid_meta.setWordWrap(True)
+        layout.addWidget(self._squid_meta)
+        return card
+
+    def _build_queue_card(self) -> QFrame:
+        card, layout, head = self._make_card("Queue", "gold")
+        self._queue_state_pill = _make_pill("Idle", "neutral")
+        head.addWidget(self._queue_state_pill)
+
+        self._queue_line = QLabel("No active queue")
+        self._queue_line.setObjectName("twinValStrong")
+        self._queue_line.setWordWrap(True)
+        layout.addWidget(self._queue_line)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(3)
+        self._queue_action = self._add_kv(grid, 0, "Action")
+        self._queue_prog = self._add_kv(grid, 1, "State")
+        self._queue_daq = self._add_kv(grid, 2, "DAQ")
+        layout.addLayout(grid)
+        layout.addStretch(1)
+        return card
+
+    @staticmethod
+    def _add_kv(grid: QGridLayout, row: int, key: str) -> QLabel:
+        k_lbl = QLabel(key)
+        k_lbl.setObjectName("twinKey")
+        v_lbl = QLabel("—")
+        v_lbl.setObjectName("twinVal")
+        v_lbl.setWordWrap(True)
+        grid.addWidget(k_lbl, row, 0, Qt.AlignmentFlag.AlignTop)
+        grid.addWidget(v_lbl, row, 1, Qt.AlignmentFlag.AlignTop)
+        grid.setColumnStretch(1, 1)
+        return v_lbl
+
+    # ---------- Snapshot synchronization ----------
+
+    def _sync_from_store(self) -> None:
+        now = self._now_provider()
+        snap = self._store.snapshot(now)
+        self._sync_snapshot(snap, now)
+
+    def _sync_snapshot(self, snap: InstrumentState, now: float) -> None:
+        readout = track_readout(snap.track, snap.geometry, now)
+        self._last_synced_version = snap.version
+        self._last_synced_at = now
+        self._label_sync_count += 1
+
+        self._update_provenance(snap, readout, now)
+        self._update_track_card(snap, readout)
+        self._update_coils_card(snap)
+        self._update_squid_card(snap)
+        self._update_queue_card(snap)
+        self._update_alarms(snap.alarms)
+
+    def _update_provenance(self, snap: InstrumentState, readout: TrackReadout, now: float) -> None:
+        # Track chip
+        track_prov = snap.track.provenance
+        track_t = snap.track.last.t if snap.track.last else None
+        if readout.stale:
+            age = format_age(now, track_t)
+            text = f"Track: STALE · {age}" if age else "Track: STALE"
+            self._set_prov("Track", text, "stale")
+        else:
+            extra = format_playback(readout.playback_speed) if track_prov is Provenance.SIMULATED else ""
+            self._set_prov_from("Track", track_prov, track_t, now, extra=extra)
+
+        # SQUID chip
+        self._set_prov_from("SQUID", snap.squid.provenance, snap.squid.t, now)
+
+        # Coils chip
+        c_prov, c_t = coils_provenance(snap.coils)
+        self._set_prov_from("Coils", c_prov, c_t, now)
+
+        # Queue chip
+        self._set_prov_from("Queue", snap.queue.provenance, snap.queue.t, now)
+
+    def _set_prov_from(
+        self,
+        name: str,
+        prov: Provenance,
+        timestamp: float | None,
+        now: float,
+        *,
+        extra: str = "",
+    ) -> None:
+        if prov is Provenance.NONE:
+            self._set_prov(name, f"{name}: NO DATA", "none")
+            return
+        state = "live" if prov is Provenance.LIVE else "simulated"
+        parts = [f"{name}: {prov.value}"]
+        if extra:
+            parts.append(extra)
+        age = format_age(now, timestamp)
+        if age:
+            parts.append(age)
+        self._set_prov(name, " · ".join(parts), state)
+
+    def _set_prov(self, name: str, text: str, state: str) -> None:
+        chip = self._prov_chips[name]
+        _set_text(chip, text)
+        _set_prop(chip, "state", state)
+
+    def _update_track_card(self, snap: InstrumentState, readout: TrackReadout) -> None:
+        sample = snap.track.last
+        self._track_uncal_pill.setVisible(not readout.units_calibrated)
+
+        if sample is None:
+            _set_text(self._track_homed_pill, "NO DATA")
+            _set_prop(self._track_homed_pill, "kind", "neutral")
+        elif sample.homed:
+            _set_text(self._track_homed_pill, "HOMED")
+            _set_prop(self._track_homed_pill, "kind", "good")
+        else:
+            _set_text(self._track_homed_pill, "NOT HOMED")
+            _set_prop(self._track_homed_pill, "kind", "warn")
+
+        _set_text(self._track_pos, format_cm(readout.position_cm, readout.units_calibrated))
+
+        if sample is None:
+            speed_txt = "—"
+        elif sample.moving:
+            direction = f" {readout.direction}" if readout.direction else ""
+            speed_txt = f"{readout.speed_cm_s:.1f} cm/s{direction}"
+        else:
+            speed_txt = "0.0 cm/s · Stopped"
+        _set_text(self._track_speed, speed_txt)
+
+        _set_text(self._track_rem, format_cm(readout.remaining_cm, readout.units_calibrated))
+
+        if readout.nearest_station is not None:
+            offset = readout.nearest_station.offset_cm
+            offset = 0.0 if abs(offset) < 0.05 else offset
+            near_txt = f"{offset:+.1f} cm from {readout.nearest_station.name}"
+        else:
+            near_txt = "—"
+        _set_text(self._track_near, near_txt)
+        _set_text(self._track_steps, format_track_telemetry(readout))
+
+    def _update_coils_card(self, snap: InstrumentState) -> None:
+        any_unverified = False
+        for kind in ("AF", "ARM", "IRM"):
+            pill, detail = self._coil_rows[kind]
+            coil: CoilState | None = snap.coils.get(kind)
+            if coil is None or coil.provenance is Provenance.NONE:
+                _set_text(pill, "—")
+                _set_prop(pill, "kind", "neutral")
+                _set_text(detail, "—")
+                continue
+
+            status = coil.status or "—"
+            _set_text(pill, status)
+            _set_prop(pill, "kind", self._coil_pill_kind(kind, status))
+
+            parts: list[str] = []
+            if coil.axis:
+                parts.append(coil.axis)
+            amp = format_coil_amplitude(coil, verbose=False)
+            if amp != "—":
+                parts.append(amp)
+                if coil.unit and not coil.unit_verified:
+                    any_unverified = True
+            _set_text(detail, " · ".join(parts) if parts else "—")
+
+        note = "(?) unit unverified against hardware" if any_unverified else ""
+        _set_text(self._coil_note, note)
+        self._coil_note.setVisible(bool(note))
+
+    @staticmethod
+    def _coil_pill_kind(kind: str, status: str) -> str:
+        if kind == "AF":
+            if status in {"Ramp Up", "Tracking", "Ramp Down"}:
+                return "active"
+            if status == "Zero":
+                return "good"
+        elif kind == "ARM":
+            if status in {"Axial ON", "Trans. ON"}:
+                return "teal"
+        elif kind == "IRM":
+            if status == "Firing":
+                return "danger"
+            if status == "Done":
+                return "good"
+        return "neutral"
+
+    def _update_squid_card(self, snap: InstrumentState) -> None:
+        squid = snap.squid
+        if squid.provenance is Provenance.NONE:
+            _set_text(self._squid_status_pill, "—")
+            _set_prop(self._squid_status_pill, "kind", "neutral")
+        else:
+            _set_text(self._squid_status_pill, squid.status)
+            _set_prop(
+                self._squid_status_pill,
+                "kind",
+                "teal" if squid.status == "DAQ On" else "neutral",
+            )
+
+        for axis_name in ("x", "y", "z"):
+            axis = getattr(squid, axis_name)
+            val_lbl, lock_pill, fj_lbl = self._squid_rows[axis_name]
+            _set_text(val_lbl, format_squid_value(axis))
+            lock_txt, lock_kind = format_squid_lock(axis)
+            _set_text(lock_pill, lock_txt)
+            _set_prop(lock_pill, "kind", lock_kind)
+            if axis.flux_jumps is None:
+                _set_text(fj_lbl, "FJ —")
+                _set_prop(fj_lbl, "kind", "neutral")
+            elif axis.flux_jumps > 0:
+                _set_text(fj_lbl, f"FJ {axis.flux_jumps}")
+                _set_prop(fj_lbl, "kind", "warn")
+            else:
+                _set_text(fj_lbl, "FJ 0")
+                _set_prop(fj_lbl, "kind", "neutral")
+
+        rng = summarize_squid_setting(squid, "range")
+        flt = summarize_squid_setting(squid, "filter")
+        slw = summarize_squid_setting(squid, "slew")
+        meta = f"Range {rng} · Filter {flt} · Slew {slw}"
+        if squid.position_cm is not None:
+            meta = f"{meta} · Core {squid.position_cm:.1f} cm"
+        _set_text(self._squid_meta, meta)
+
+    def _update_queue_card(self, snap: InstrumentState) -> None:
+        q = snap.queue
+        state = q.run_state or "Idle"
+        _set_text(self._queue_state_pill, state)
+        state_kind = {
+            "Running": "teal",
+            "Completed": "good",
+            "Paused": "warn",
+            "Stopping": "warn",
+            "Failed": "danger",
+            "Aborted": "danger",
+        }.get(state, "neutral")
+        _set_prop(self._queue_state_pill, "kind", state_kind)
+
+        if q.queue_line_total > 0:
+            line = f"Queue line {q.queue_line_index} / {q.queue_line_total}"
+            if q.sample_id:
+                line = f"{line} · {q.sample_id}"
+        elif q.sample_id:
+            line = f"Sample · {q.sample_id}"
+        else:
+            line = "No active queue"
+        _set_text(self._queue_line, line)
+
+        if q.action_total > 0:
+            action = f"{q.action_index} / {q.action_total}"
+            if q.action_name:
+                action = f"{action} · {q.action_name}"
+        else:
+            action = q.action_name or "—"
+        _set_text(self._queue_action, action)
+        _set_text(self._queue_prog, q.program_state or "—")
+
+        if q.daq_total > 0:
+            daq = f"{q.daq_type or 'Sample'} {q.daq_index} / {q.daq_total}"
+        else:
+            daq = "—"
+        _set_text(self._queue_daq, daq)
+
+    def _update_alarms(self, alarms: tuple[Alarm, ...]) -> None:
+        sig = tuple((a.severity, a.code, a.message) for a in alarms)
+        if sig == self._alarm_signature:
+            return
+        self._alarm_signature = sig
+
+        while self._alarm_flow.count():
+            item = self._alarm_flow.takeAt(0)
+            if item is not None and item.widget() is not None:
+                widget = item.widget()
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+
+        faults = [a for a in alarms if a.severity == "fault"]
+        warnings = [a for a in alarms if a.severity == "warning"]
+        infos = [a for a in alarms if a.severity not in {"fault", "warning"}]
+
+        if not faults and not warnings:
+            self._add_alarm_chip("No alarms", "ok")
+        for alarm in faults:
+            self._add_alarm_chip(f"FAULT · {alarm.message}", "fault")
+        for alarm in warnings:
+            self._add_alarm_chip(f"WARN · {alarm.message}", "warning")
+        for alarm in infos:
+            self._add_alarm_chip(alarm.message, "info")
+        self._alarm_flow.invalidate()
+        self._alarm_bar.updateGeometry()
+
+    def _add_alarm_chip(self, text: str, severity: str) -> None:
+        chip = QLabel(text)
+        chip.setObjectName("twinAlarmChip")
+        chip.setProperty("severity", severity)
+        chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self._alarm_flow.addWidget(chip)

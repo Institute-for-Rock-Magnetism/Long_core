@@ -21,7 +21,7 @@ class DesktopWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.repo = WorkspaceRepository(Path(self.temp.name)/"data")
-        self.window = MainWindow(ApplicationConfig(), self.repo, logging.getLogger("test_ui"))
+        self.window = MainWindow(ApplicationConfig(simulation_speed=1000), self.repo, logging.getLogger("test_ui"))
         self.window.config_path = Path(self.temp.name)/"application.json"
         self.window.show()
         APP.processEvents()
@@ -88,6 +88,26 @@ class DesktopWorkflowTests(unittest.TestCase):
         pump_until(lambda: not self.window.engine.active)
         self.assertFalse(self.window.isVisible())
         self.assertEqual(self.repo.list_runs()[0]["state"], "Aborted")
+    def test_closing_commissioning_track_releases_live_twin_feed(self):
+        from dataclasses import replace
+        from long_core_gui.domain.twin import Provenance, TrackSample
+        from long_core_gui.infrastructure.simulated_smc25 import SimulatedSmc25
+
+        self.window.config = replace(self.window.config, hardware_enabled=True)
+        page = self.window.pages["Commissioning"]
+        store = self.window.instrument_state
+        store.publish_track_sample(TrackSample(1, 55000), Provenance.SIMULATED, source="run-sim")
+        with patch("long_core_gui.ui.commissioning.PySerialTransport", SimulatedSmc25), patch(
+            "long_core_gui.ui.commissioning.hardware_access_enabled", return_value=True,
+        ):
+            page._refresh_track_status()
+            pump_until(lambda: not page.track_busy and store.snapshot().track.last is not None
+                       and store.snapshot().track.provenance is Provenance.LIVE)
+            self.assertEqual(store.snapshot().track.last.position_steps, 1000)
+            self.assertTrue(page.close_track())
+        self.assertEqual(store.snapshot().track.provenance, Provenance.SIMULATED)
+        self.assertEqual(store.snapshot().track.last.position_steps, 55000)
+
     def test_background_probe_uses_capture_and_releases_thread(self):
         from dataclasses import replace
         from long_core_gui.infrastructure.serial_transport import SimulatedSerialTransport

@@ -11,10 +11,11 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from ..domain.twin import Provenance
 from ..infrastructure.config import TRACK_PORT, ConfigValidationError, Subsystem
 from ..infrastructure.probe import (
     ProbeSession,
-    allowed_commands, iter_available_ports,
+    allowed_commands, iter_available_ports, squid_probe_state,
 )
 from ..infrastructure.serial_transport import (
     MotionAuthorization, PySerialTransport, hardware_access_enabled,
@@ -68,6 +69,7 @@ class CommissioningPage(QWidget):
         self.window = window
         self._probe_worker = None
         self._track: TrackController | None = None
+        self._track_session: tuple[Provenance, object] | None = None
         self._track_verified = False
         self._track_workers: dict[str, _TrackWorker] = {}
         self._track_capture_ok = True
@@ -277,14 +279,26 @@ class CommissioningPage(QWidget):
                     self.track_result.setText("Assign the Track motor to its verified COM4 port.")
                     return
                 transport = PySerialTransport(profile)
+                provenance = Provenance.LIVE
             else:
                 transport = SimulatedSmc25()
-            self._track = TrackController(transport, self.window.config.track_commissioning)
+                provenance = Provenance.SIMULATED
+            store = self.window.instrument_state
+            session = object()
+            self._track_session = provenance, session
+            self._track = TrackController(
+                transport, self.window.config.track_commissioning,
+                observer=lambda sample: store.publish_track_sample(
+                    sample, provenance, source="commissioning", session=session,
+                ),
+            )
         track = self._track
+        track_session = self._track_session
         self._track_verified = False
 
         def read():
             track.transport.open()
+            self.window.instrument_state.open_track_source("commissioning", *track_session)
             self._track_opened.emit()
             identity = track.verify_identity()
             status = track.read_status()
@@ -304,7 +318,10 @@ class CommissioningPage(QWidget):
             return False
         if self._track is not None:
             self._track.transport.close()
+            self.window.instrument_state.close_track_source("commissioning", *self._track_session)
+            self._track.close_observer()
             self._track = None
+            self._track_session = None
         self._track_verified = False
         self.track_ready.setChecked(False)
         self.track_status.setText("Open the track with Refresh.")
@@ -559,6 +576,9 @@ class CommissioningPage(QWidget):
         worker.start()
 
     def _capture_ready(self, capture):
+        squid = squid_probe_state(capture)
+        if squid is not None:
+            self.window.instrument_state.publish_squid(squid)
         try:
             saved = self.window.repository.save_probe_capture(capture)
         except OSError as exc:

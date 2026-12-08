@@ -37,7 +37,7 @@ def main():
             QFontDatabase.addApplicationFont(str(font_dir/name))
     app.setStyleSheet(APP_STYLE)
     with tempfile.TemporaryDirectory() as directory:
-        window = MainWindow(ApplicationConfig(), WorkspaceRepository(directory), logging.getLogger("preview"))
+        window = MainWindow(ApplicationConfig(simulation_speed=1000), WorkspaceRepository(directory), logging.getLogger("preview"))
         settings = QSettings(str(Path(directory) / "updates.ini"), QSettings.Format.IniFormat)
         updater = InstrumentUpdater(
             update_config(), __version__, window,

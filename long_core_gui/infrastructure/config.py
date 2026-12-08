@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from math import isfinite
 from pathlib import Path
 from typing import Any, Mapping
+
+from ..domain.twin import TrackGeometry
 
 APPLICATION_CONFIG_VERSION = 1
 INSTRUMENT_CONFIG_VERSION = 2
@@ -248,6 +251,8 @@ class ApplicationConfig:
     log_backup_count: int = 5
     instruments: InstrumentConfig = field(default_factory=InstrumentConfig)
     track_commissioning: TrackCommissioningLimits = field(default_factory=TrackCommissioningLimits)
+    simulation_speed: float = 10.0
+    track_geometry: TrackGeometry = field(default_factory=TrackGeometry)
 
     def __post_init__(self) -> None:
         if self.version != APPLICATION_CONFIG_VERSION:
@@ -276,6 +281,11 @@ class ApplicationConfig:
             raise ConfigValidationError("instruments must be an InstrumentConfig")
         if not isinstance(self.track_commissioning, TrackCommissioningLimits):
             raise ConfigValidationError("track_commissioning must be TrackCommissioningLimits")
+        if (type(self.simulation_speed) not in (int, float)
+                or not isfinite(self.simulation_speed) or self.simulation_speed <= 0):
+            raise ConfigValidationError("simulation_speed must be finite and positive")
+        if not isinstance(self.track_geometry, TrackGeometry):
+            raise ConfigValidationError("track_geometry must be a TrackGeometry")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -293,6 +303,8 @@ class ApplicationConfig:
                 name: getattr(self.track_commissioning, name)
                 for name in TrackCommissioningLimits.__dataclass_fields__
             },
+            "simulation_speed": self.simulation_speed,
+            "track_geometry": self.track_geometry.to_dict(),
         }
 
     @classmethod
@@ -309,6 +321,11 @@ class ApplicationConfig:
         try:
             if "track_commissioning" in values:
                 values["track_commissioning"] = TrackCommissioningLimits(**values["track_commissioning"])
+            if "track_geometry" in values:
+                try:
+                    values["track_geometry"] = TrackGeometry.from_dict(values["track_geometry"])
+                except ValueError as exc:
+                    raise ConfigValidationError(f"invalid track_geometry: {exc}") from exc
             return cls(**values)
         except TypeError as exc:
             raise ConfigValidationError("invalid application config") from exc

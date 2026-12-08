@@ -44,10 +44,10 @@ QFrame#topbar { background: rgba(255, 254, 250, 170); border: 1px solid rgba(255
 QLabel#brandMark { color: #102A36; background: #F4A261; border-radius: 12px; font: 800 14px "Segoe UI"; min-width: 42px; min-height: 42px; max-width: 42px; max-height: 42px; }
 QLabel#brand { color: #ffffff; font: 750 18px "Segoe UI"; letter-spacing: 1px; }
 QLabel#brandCaption { color: #a9cbc6; font: 650 9px "Segoe UI"; letter-spacing: 1px; }
-QLabel#navSection { color: #78a39e; font: 700 9px "Segoe UI"; letter-spacing: 1px; padding: 0 12px 5px 12px; }
+QLabel#navSection { color: #78a39e; font: 700 9px "Segoe UI"; letter-spacing: 1px; padding: 0 12px 3px 12px; }
 QLabel#sidebarSafetyTitle { color: #f0c47e; font: 750 9px "Segoe UI"; letter-spacing: 1px; }
 QLabel#sidebarSafetyCopy { color: #d8e7e4; font-size: 11px; }
-QFrame#sidebarSafety { background: #174951; border: 1px solid #286069; border-radius: 11px; padding: 9px 10px; }
+QFrame#sidebarSafety { background: #174951; border: 1px solid #286069; border-radius: 11px; }
 QLabel#topEyebrow { color: #6a7977; font: 700 9px "Segoe UI"; letter-spacing: 1px; }
 QLabel#topLocation { color: #193b40; font: 700 16px "Segoe UI"; }
 QLabel#pageTitle { color: #102A36; font: 750 31px "Segoe UI"; }
@@ -79,7 +79,7 @@ QPushButton[kind="danger"]:hover { background: #a03727; }
 QPushButton[kind="danger"]:pressed { background: #8d2d1f; }
 QPushButton[kind="nav"] {
     color: #cfe0dc; background: transparent; border: 1px solid transparent; text-align: left;
-    padding: 0 14px; min-height: 39px; border-radius: 12px; font-weight: 600;
+    padding: 0 14px; min-height: 35px; border-radius: 11px; font-weight: 600;
 }
 QPushButton[kind="nav"]:hover { background: #17454c; }
 QPushButton[kind="nav"]:checked { color: #102A36; background: #F4A261; border-color: #F4A261; }
@@ -224,6 +224,62 @@ QMessageBox { background: #f5f4f1; }
 QMessageBox QLabel { color: #17313B; background: transparent; }
 QStatusBar { background: transparent; color: #52666D; }
 QListWidget, QListView { background: rgba(255, 254, 250, 230); border: 1px solid #e2e0da; border-radius: 11px; }
+
+/* ---------- instrument twin ---------- */
+QLabel#twinTitle { color: #102A36; font: 750 25px "Segoe UI"; }
+QLabel#twinSubtitle { color: #4d605d; font: 12px "Segoe UI"; }
+QFrame#twinSchematicCard {
+    background: rgba(255, 254, 250, 210);
+    border: 1px solid rgba(255, 255, 255, 245);
+    border-radius: 18px;
+}
+QFrame#twinCard {
+    background: rgba(255, 254, 250, 195);
+    border: 1px solid rgba(255, 255, 255, 240);
+    border-top: 3px solid #2d6970;
+    border-radius: 16px;
+}
+QFrame#twinCard[tone="rust"] { border-top-color: #C76532; }
+QFrame#twinCard[tone="gold"] { border-top-color: #c38b20; }
+QFrame#twinCard[tone="slate"] { border-top-color: #637673; }
+QLabel#twinHeroValue { color: #102A36; font: 700 21px "Segoe UI"; }
+QLabel#twinKey { color: #52666D; font: 600 11px "Segoe UI"; }
+QLabel#twinVal { color: #17313B; font: 600 11px "Segoe UI"; }
+QLabel#twinValStrong { color: #102A36; font: 700 12px "Segoe UI"; }
+QLabel#twinMono { color: #102A36; font: 600 11px "Consolas"; }
+QLabel#twinSecondary { color: #63767a; font: 10px "Consolas"; }
+QLabel#twinNote { color: #63767a; font: 10px "Segoe UI"; }
+QLabel#twinProvChip {
+    border-radius: 10px; padding: 3px 9px; font: 700 10px "Segoe UI";
+    color: #525d5c; background: #e9e8e3;
+}
+QLabel#twinProvChip[state="live"] { color: #ffffff; background: #2d6970; }
+QLabel#twinProvChip[state="simulated"] { color: #5c4100; background: #f6d98a; }
+QLabel#twinProvChip[state="stale"] { color: #ffffff; background: #b3422f; }
+QLabel#twinProvChip[state="none"] { color: #525d5c; background: #e9e8e3; }
+QLabel#twinPill {
+    border-radius: 8px; padding: 2px 7px; font: 700 10px "Segoe UI";
+    color: #525d5c; background: #e9e8e3;
+}
+QLabel#twinPill[kind="good"] { color: #174d40; background: #d9efe6; }
+QLabel#twinPill[kind="teal"] { color: #ffffff; background: #2d6970; }
+QLabel#twinPill[kind="active"] { color: #ffffff; background: #C76532; }
+QLabel#twinPill[kind="warn"] { color: #5c4100; background: #f6d98a; }
+QLabel#twinPill[kind="danger"] { color: #ffffff; background: #b3422f; }
+QLabel#twinPill[kind="uncal"] { color: #7a4b00; background: #f9e6b3; border: 1px solid #e3c274; }
+QFrame#twinAlarmBar {
+    background: rgba(255, 254, 250, 195);
+    border: 1px solid rgba(255, 255, 255, 240);
+    border-radius: 14px;
+}
+QLabel#twinAlarmChip {
+    border-radius: 9px; padding: 3px 9px; font: 700 11px "Segoe UI";
+    color: #52666D; background: #eceae4;
+}
+QLabel#twinAlarmChip[severity="ok"] { color: #174d40; background: #d9efe6; }
+QLabel#twinAlarmChip[severity="fault"] { color: #ffffff; background: #b3422f; }
+QLabel#twinAlarmChip[severity="warning"] { color: #5c4100; background: #f6d98a; }
+QLabel#twinAlarmChip[severity="info"] { color: #4d5f64; background: #eae8e1; }
 """
 
 APP_STYLE = APP_STYLE.replace("__ASSETS_DIR__", _ASSETS)

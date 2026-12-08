@@ -12,10 +12,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any, Iterable, Mapping, Sequence
 
+from ..domain.twin import Provenance, SquidAxisState, SquidState
 from .config import Subsystem
+from .protocols import SquidFeedback
 from .serial_transport import TRACK_READ_ONLY_COMMANDS, SerialTransport, TrackCommandDenied, TransportError
 from .squid import SquidReplyError, verify_connection_reply
 
@@ -101,6 +103,25 @@ class ProbeCapture:
             custom=tuple(ProbeStepResult.from_dict(item) for item in data.get("custom", [])),
             ok=bool(data.get("ok", True)),
         )
+
+
+def squid_probe_state(capture: ProbeCapture) -> SquidState | None:
+    """Build a live status snapshot from the axes actually queried in a capture."""
+    if capture.subsystem != Subsystem.SQUID.value:
+        return None
+    axes = {}
+    for step in (*capture.steps, *capture.custom):
+        if step.command not in {"XSSA", "YSSA", "ZSSA"}:
+            continue
+        try:
+            status = verify_connection_reply(step.rx_text)
+        except SquidReplyError:
+            continue
+        axes[step.command[0].lower()] = SquidAxisState(
+            locked={SquidFeedback.OPEN: False, SquidFeedback.CLOSE: True}.get(status.feedback),
+            range=status.range.value, filter=status.filter.value, slew=status.slew.value,
+        )
+    return SquidState(provenance=Provenance.LIVE, t=monotonic(), **axes) if axes else None
 
 
 # --------------------------------------------------------------------------

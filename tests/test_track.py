@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import sys
-from threading import Event
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -25,16 +25,151 @@ def authorize(transport, *commands, ttl=120):
     return MotionAuthorization(transport, frozenset(cmd.encode() + b"\r" for cmd in commands), ttl)
 
 
-def controller(fake=None):
+def controller(fake=None, *, observer=None):
     transport = fake or SimulatedSmc25()
     transport.open()
-    track = TrackController(transport)
+    track = TrackController(transport, observer=observer)
     track.POLL_INTERVAL = 0.005
     return track, transport
 
 
 def stage(track, transport, steps=100, direction="+"):
     return track.stage_relative_move(steps, direction, authorization=authorize(transport, direction, f"N{steps}"))
+
+
+def test_observer_changes_no_frames_and_reports_increasing_go_positions(monkeypatch):
+    tick = 0
+
+    def simulated_clock():
+        nonlocal tick
+        tick += 1
+        return tick / 40
+
+    monkeypatch.setattr("long_core_gui.infrastructure.simulated_smc25.monotonic", simulated_clock)
+    samples = []
+    stopped = Event()
+
+    def observe(sample):
+        samples.append(sample)
+        if sample.event == "stopped":
+            stopped.set()
+
+    logs = []
+    for observer in (None, observe):
+        tick = 0
+        track, transport = controller(SimulatedSmc25(position=200), observer=observer)
+        track.read_status()
+        track.home(authorization=authorize(transport, *track.home_commands()))
+        stage(track, transport, steps=200)
+        assert track.go(authorization=authorize(transport, "G")).position == 200
+        track.stop()
+        logs.append(transport.writes)
+    assert stopped.wait(1)
+    assert logs[0] == logs[1]
+    assert samples[0].inputs is not None
+    assert any(sample.event == "home" and sample.homed for sample in samples)
+    go_samples = [s for s in samples if s.event == "monitor" and s.target_steps == 200]
+    assert all(s.direction == 1 for s in go_samples)
+    moving_positions = [s.position_steps for s in go_samples if s.moving]
+    assert moving_positions == sorted(set(moving_positions))
+    assert len(moving_positions) >= 3
+    assert go_samples[0].moving and not go_samples[-1].moving
+    assert not samples[-1].motion_verified
+
+
+def test_observer_exceptions_do_not_break_move(caplog):
+    notified = Event()
+
+    def broken_observer(sample):
+        if sample.position_steps == 1100 and not sample.moving:
+            notified.set()
+        raise RuntimeError("observer failure")
+
+    track, transport = controller(observer=broken_observer)
+    stage(track, transport)
+    assert track.go(authorization=authorize(transport, "G")).position == 1100
+    assert notified.wait(1)
+    assert "observer failure" in caplog.text
+
+
+def test_observer_reuses_dispatcher_and_slow_callback_cannot_block_go(monkeypatch):
+    entered = Event()
+    release = Event()
+    ready = Event()
+    threads = []
+
+    def dispatch_thread(*args, **kwargs):
+        thread = Thread(*args, **kwargs)
+        threads.append(thread)
+        return thread
+
+    def observe(sample):
+        if sample.moving:
+            entered.set()
+            release.wait(3)
+        if sample.event == "status":
+            ready.set()
+
+    monkeypatch.setattr("long_core_gui.services.track.Thread", dispatch_thread)
+    track, transport = controller(observer=observe)
+    track.read_status()
+    assert ready.wait(1)
+    stage(track, transport)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        move = pool.submit(track.go, authorization=authorize(transport, "G"))
+        try:
+            assert entered.wait(1)
+            assert move.result(timeout=1).position == 1100
+            assert len(threads) == 1
+            track.close_observer()
+        finally:
+            release.set()
+    threads[0].join(timeout=1)
+    assert not threads[0].is_alive()
+
+
+def test_positive_home_search_has_no_vp_target_or_remaining_distance():
+    samples = []
+    homed = Event()
+
+    def observe(sample):
+        samples.append(sample)
+        if sample.homed:
+            homed.set()
+
+    track, transport = controller(ScriptedHome(position=-300, positions=[-260, -100, 0]), observer=observe)
+    authorization = authorize(transport, *track.home_commands(direction="+"))
+    assert track.home(direction="+", allow_positive=True, authorization=authorization).position == 0
+    assert homed.wait(1)
+    searching = [sample for sample in samples if sample.event == "home" and sample.moving]
+    assert len(searching) >= 2
+    assert searching[0].position_steps == -300
+    assert all(sample.target_steps is None and sample.remaining_steps is None for sample in searching)
+    assert all(sample.message == "Seeking home switch" for sample in searching)
+    assert samples[-1].target_steps is None
+    track.close_observer()
+
+
+def test_limit_observation_keeps_last_position_and_fault():
+    samples = []
+    fault = Event()
+
+    def observe(sample):
+        samples.append(sample)
+        if sample.event == "fault":
+            fault.set()
+
+    track, transport = controller(SimulatedSmc25(position=SimulatedSmc25.FAR_LIMIT - 10), observer=observe)
+    stage(track, transport)
+    with pytest.raises(TrackError, match="hard limit"):
+        track.go(authorization=authorize(transport, "G"))
+    assert fault.wait(1)
+    assert samples[-1].poll_code == "HARD_LIMIT"
+    assert samples[-1].refresh_required
+    last_vp = next(s.position_steps for s in reversed(samples[:-1]) if s.event == "monitor")
+    assert samples[-1].position_steps == last_vp
+    assert not samples[-1].moving
+    assert "hard limit" in samples[-1].message
 
 
 @pytest.mark.parametrize(("builder", "minimum", "maximum", "prefix"), [
