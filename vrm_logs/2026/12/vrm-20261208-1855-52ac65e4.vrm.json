@@ -1,0 +1,41 @@
+{
+  "baseline_volts": [
+    0.01099,
+    -0.05953,
+    1.00212
+  ],
+  "calibration": {
+    "range_factor": 1e-05,
+    "x": -3.41,
+    "y": -3.47,
+    "z": -2.516
+  },
+  "device": {
+    "port": "COM3"
+  },
+  "display_unit": "Volts",
+  "error": "",
+  "handoff_context": {
+    "association_status": "standalone",
+    "reason": "no main-app handoff context was provided",
+    "run_association_status": "unassociated",
+    "schema": "rapidpy.vrm.standalone_context.v1"
+  },
+  "interval_s": 3.0,
+  "outcome": "window_closed",
+  "output_csv": "D:\\LongCore_data\\vrm_baseline_2026-12-08.csv",
+  "output_sha256": "435a5aa36b063b42e943e6f7f9c2126f8605a35ba0df2c2ef775bd07a89a10f5",
+  "output_size_bytes": 146105,
+  "provenance": {
+    "kind": "live_hardware",
+    "simulated": false,
+    "statement": "VRM values acquired from the configured serial SQUID client."
+  },
+  "row_count": 1251,
+  "schema": "rapidpy.vrm.session_manifest.v2",
+  "session_end_utc": "2026-12-08T20:58:39.958105+00:00",
+  "session_id": "52ac65e4-1810-4ba6-8672-7bb85e97a9d6",
+  "session_start_utc": "2026-12-08T18:55:55.379422+00:00",
+  "spacing_mode": "Linear",
+  "write_mode": "new"
+}
