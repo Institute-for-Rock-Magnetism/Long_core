@@ -5,11 +5,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QTextCursor, QTextFormat
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
-    QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from ..domain import (
@@ -21,6 +22,7 @@ from ..infrastructure import Subsystem
 from ..infrastructure.error_codes import LegacyErrorCatalog
 from ..infrastructure.legacy_settings import LegacySettings
 from .recipe_dialog import RecipeDialog
+from .twin.compact import RunTwinPanel
 from .plot_widget import MeasurementPlots
 from .widgets import MetricCard, button, page_title
 
@@ -261,7 +263,10 @@ class RunPage(QWidget):
         controls.addStretch(); controls.addWidget(self.start); controls.addWidget(self.pause); controls.addWidget(self.abort)
         root.addLayout(controls)
         self.progress = QProgressBar(); self.progress.setRange(0, 100); root.addWidget(self.progress)
-        split = QHBoxLayout()
+
+        # The live twin sits above the run state and the action plan. Both
+        # dividers are draggable so the operator can trade twin height for plan rows.
+        self.twin = RunTwinPanel(window)
         state_box = QGroupBox("Current state"); state_layout = QVBoxLayout(state_box)
         self.state = QLabel("Idle"); self.state.setObjectName("metricValue")
         self.detail = QLabel("Ready to build a plan"); self.detail.setWordWrap(True)
@@ -271,7 +276,37 @@ class RunPage(QWidget):
         self.actions.setProperty("console", True)
         self.actions.setPlaceholderText("The validated action sequence will appear here before execution.")
         action_layout.addWidget(self.actions)
-        split.addWidget(state_box, 1); split.addWidget(action_box, 3); root.addLayout(split, 1)
+
+        self.lower_split = QSplitter(Qt.Orientation.Horizontal)
+        self.lower_split.setChildrenCollapsible(False)
+        self.lower_split.addWidget(state_box); self.lower_split.addWidget(action_box)
+        self.lower_split.setStretchFactor(0, 1); self.lower_split.setStretchFactor(1, 3)
+        self.split = QSplitter(Qt.Orientation.Vertical)
+        self.split.setChildrenCollapsible(False)
+        self.split.addWidget(self.twin); self.split.addWidget(self.lower_split)
+        self.split.setStretchFactor(0, 3); self.split.setStretchFactor(1, 2)
+        self.split.setSizes([460, 300])
+        root.addWidget(self.split, 1)
+
+    def highlight_action(self, index: int) -> None:
+        """Mark the running action (1-based) in the plan and keep it in view."""
+        block = self.actions.document().findBlockByNumber(index - 1)
+        if not block.isValid():
+            self.actions.setExtraSelections([])
+            return
+        selection = QTextEdit.ExtraSelection()
+        # Amber band: visible on the dark console in both themes.
+        selection.format.setBackground(QColor(242, 166, 64, 110))
+        selection.format.setForeground(QColor(255, 255, 255))
+        selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+        cursor = QTextCursor(block)
+        selection.cursor = cursor
+        self.actions.setExtraSelections([selection])
+        self.actions.setTextCursor(cursor)
+        self.actions.ensureCursorVisible()
+
+    def clear_highlight(self) -> None:
+        self.actions.setExtraSelections([])
 
     def set_homing(self, value: str) -> None:
         if self.window.engine.active: return

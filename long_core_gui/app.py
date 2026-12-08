@@ -14,7 +14,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PySide6.QtCore import QStandardPaths, Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from long_core_gui import __version__
@@ -42,8 +42,31 @@ def _application_home() -> Path:
     return Path(location or (Path.home() / ".long-core-control"))
 
 
+APP_USER_MODEL_ID = "IRM.LongCoreControl"
+ICON_PATH = Path(__file__).resolve().parent / "ui" / "assets" / "long-core-control.ico"
+
+
+def _set_windows_app_id() -> None:
+    """Give the process its own taskbar identity so Windows shows the app icon.
+
+    Without an explicit AppUserModelID, a ``pythonw -m long_core_gui`` process
+    is grouped under pythonw.exe and the taskbar shows the Python icon.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except (AttributeError, OSError):
+        pass
+
+
 def create_application(argv: list[str] | None = None) -> tuple[QApplication, MainWindow]:
+    _set_windows_app_id()
     app = QApplication(argv if argv is not None else sys.argv)
+    if ICON_PATH.exists():
+        app.setWindowIcon(QIcon(str(ICON_PATH)))
     app.setApplicationName("Long Core Control")
     app.setOrganizationName("Institute for Rock Magnetism")
     app.setApplicationVersion(__version__)

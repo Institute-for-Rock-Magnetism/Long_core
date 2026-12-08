@@ -228,6 +228,7 @@ class MainWindow(QMainWindow):
         self.instrument_state.publish_queue(
             expected_action=current, action_index=current, action_total=total, sample_id=action.sample_id,
         )
+        self.pages["Run"].highlight_action(current)
         self.log_event(f"Action {current}/{total}: {action.opcode.value} ({action.sample_id or 'queue'})")
 
     def _on_measurement(self, record: dict[str, object]) -> None:
@@ -252,6 +253,8 @@ class MainWindow(QMainWindow):
         self.instrument_state.publish_queue(run_state=state)
         self.pages["Run"].state.setText(state)
         self.pages["Run"].detail.setText(f"Simulation {state.lower()}")
+        if state == "Completed":
+            self.pages["Run"].clear_highlight()
         if self._run_record:
             self._run_record.update(state=state, finished_at=datetime.now().astimezone().isoformat())
             try:
