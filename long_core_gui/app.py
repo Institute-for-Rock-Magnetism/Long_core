@@ -118,6 +118,10 @@ def main() -> int:
 
     sys.excepthook = report_uncaught
     window.show()
+    if "--page" in sys.argv[:-1]:
+        page = sys.argv[sys.argv.index("--page") + 1]
+        if page in window.pages:
+            window.show_page(page)
     if "--smoke-test" in sys.argv:
         QTimer.singleShot(500, app.quit)
     else:

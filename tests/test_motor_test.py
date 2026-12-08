@@ -33,6 +33,7 @@ def test_limits_default_to_labview_manual_values_and_round_trip():
     assert (limits.min_accel_decel, limits.max_speed, limits.max_relative_steps) == (10, 6000, 170_000)
     config = ApplicationConfig.from_dict(ApplicationConfig(motor_test=MotorTestLimits(max_speed=12000)).to_dict())
     assert config.motor_test.max_speed == 12000
+    assert "motor_test" not in ApplicationConfig().to_dict()  # older builds can still read it
     for bad in ({"max_speed": 12001}, {"max_relative_steps": 15}, {"min_accel_decel": -1}):
         with pytest.raises(ConfigValidationError):
             MotorTestLimits(**bad)

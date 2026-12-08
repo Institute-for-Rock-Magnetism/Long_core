@@ -321,6 +321,14 @@ class ApplicationConfig:
             raise ConfigValidationError("motor_test must be MotorTestLimits")
 
     def to_dict(self) -> dict[str, Any]:
+        values = self._to_dict()
+        # Builds before the Motor test page reject unknown keys; keep their
+        # shared config readable unless the operator changed these limits.
+        if self.motor_test == MotorTestLimits():
+            del values["motor_test"]
+        return values
+
+    def _to_dict(self) -> dict[str, Any]:
         return {
             "version": self.version,
             "application_name": self.application_name,

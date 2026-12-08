@@ -16,7 +16,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
-    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..domain.twin import Provenance, cm_to_steps, steps_to_cm
@@ -70,13 +70,22 @@ class MotorTestPage(QWidget):
         self._capture_ok = True
         limits = window.config.motor_test
 
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self); outer.setContentsMargins(0, 0, 0, 0)
         heading, caption = page_title(
             "Motor test",
             "Run the SMC25 sample-handler motor on its own, with every command the LabVIEW driver and "
             "Track Utilities panel could send. Each frame is shown for confirmation first; STOP and ABORT never wait.",
         )
-        root.addWidget(heading); root.addWidget(caption); root.addSpacing(6)
+        outer.addWidget(heading); outer.addWidget(caption)
+        # Scroll the body at small window sizes instead of squashing the tabs.
+        scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        body = QWidget(); body.setObjectName("motorTestBody")
+        body.setStyleSheet("QWidget#motorTestBody { background: transparent; }")
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+        root = QVBoxLayout(body); root.setContentsMargins(0, 6, 8, 0)
 
         # -- connection, readiness and stops ---------------------------------
         top = QFrame(); top.setObjectName("safetyCard")
@@ -92,7 +101,7 @@ class MotorTestPage(QWidget):
             controls.addWidget(control)
         controls.addStretch()
         session_col.addLayout(controls)
-        self.ready = QCheckBox("Operator at the instrument, track clear, hand near the STOP button")
+        self.ready = QCheckBox("Operator at the instrument, track clear, ready to STOP")
         self.ready.toggled.connect(self.refresh)
         session_col.addWidget(self.ready)
         top_row.addLayout(session_col, 1)
@@ -109,8 +118,9 @@ class MotorTestPage(QWidget):
         root.addWidget(top)
 
         # -- status readouts ------------------------------------------------
-        status_box = QGroupBox("Controller status (read-only: ?, %, VP, VG, VN, VI, VO, VA, VD, VB, VM)")
-        grid = QGridLayout(status_box)
+        status_box = QGroupBox("Controller status")
+        status_box.setToolTip("Read-only queries: ?, %, VP, VG, VN, VI, VO, VA, VD, VB, VM")
+        grid = QGridLayout(status_box); grid.setVerticalSpacing(2)
         mono = QFont("Consolas"); mono.setStyleHint(QFont.StyleHint.Monospace)
         self.readouts: dict[str, QLabel] = {}
         fields = (
@@ -141,7 +151,8 @@ class MotorTestPage(QWidget):
         self.log.setPlaceholderText("Every TX/RX exchange appears here and is saved under probes/ in the workspace.")
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.tabs); split.addWidget(self.log)
-        split.setChildrenCollapsible(False); split.setSizes([330, 200])
+        split.setChildrenCollapsible(False); split.setSizes([330, 160])
+        self.tabs.setMinimumHeight(230); self.log.setMinimumHeight(90)
         root.addWidget(split, 1)
         self.refresh()
 
@@ -167,18 +178,19 @@ class MotorTestPage(QWidget):
         apply = button("Write settings", "primary"); apply.clicked.connect(self.apply_settings)
         row2.addStretch(); row2.addWidget(apply)
         layout.addLayout(row2)
-        presets = QHBoxLayout()
-        presets.addWidget(QLabel("LabVIEW presets:"))
-        for name, values in (
-            ("Set ADV default (A50 D50 M12000)", (50, 50, None, 12000)),
-            ("Track Utilities Go (M6000)", (None, None, None, 6000)),
-            ("Go To Home (M5000)", (None, None, None, 5000)),
-            ("Find Home Switch (A10 D10 M1000)", (10, 10, None, 1000)),
-            ("Gentle first test (A50 D50 B100 M500)", (50, 50, 100, 500)),
-        ):
-            control = button(name); control.clicked.connect(lambda _=False, v=values: self._preset(*v))
-            presets.addWidget(control)
-        presets.addStretch()
+        presets = QGridLayout(); presets.setHorizontalSpacing(8); presets.setVerticalSpacing(6)
+        presets.addWidget(QLabel("LabVIEW presets:"), 0, 0)
+        for index, (name, tip, values) in enumerate((
+            ("Gentle first test", "A50 D50 B100 M500", (50, 50, 100, 500)),
+            ("Find Home Switch", "Find Home Switch.vi: A10 D10 M1000", (10, 10, None, 1000)),
+            ("Go To Home", "Go To Home.vi: M5000", (None, None, None, 5000)),
+            ("Track Utilities Go", "Track Utilities.vi Go: M6000", (None, None, None, 6000)),
+            ("Set ADV default", "Set ADV.vi default: A50 D50 M12000 (capped by motor_test.max_speed)", (50, 50, None, 12000)),
+        )):
+            control = button(name); control.setToolTip(tip)
+            control.clicked.connect(lambda _=False, v=values: self._preset(*v))
+            presets.addWidget(control, index // 3, 1 + index % 3)
+        presets.setColumnStretch(4, 1)
         layout.addLayout(presets)
         note = QLabel(
             "Higher A/D values give slower ramps. B must not exceed M. The controller limits M to 12000; "
@@ -204,7 +216,7 @@ class MotorTestPage(QWidget):
         self.rel_cm = QLabel()
         self.rel_steps.valueChanged.connect(self._update_rel_cm)
         self.rel_direction = QComboBox(); self.rel_direction.addItems(["+", "-"])
-        self.rel_wait = QCheckBox("Go & wait (GF)")
+        self.rel_wait = QCheckBox("Go && wait (GF)")
         go_rel = button("Move", "primary"); go_rel.clicked.connect(self.move_relative)
         for widget in (QLabel("Steps"), self.rel_steps, self.rel_cm, QLabel("Direction"), self.rel_direction, self.rel_wait):
             rel_row.addWidget(widget)
@@ -213,7 +225,7 @@ class MotorTestPage(QWidget):
         absolute = QGroupBox("Absolute move  ( P<position>, G or GF )  as Track Utilities 'Absolute move - P' + 'Go - G'")
         abs_row = QHBoxLayout(absolute)
         self.abs_target = _spin(-8_388_608, 8_388_607, 0, 100, " steps")
-        self.abs_wait = QCheckBox("Go & wait (GF)")
+        self.abs_wait = QCheckBox("Go && wait (GF)")
         go_abs = button("Go", "primary"); go_abs.clicked.connect(self.move_absolute)
         for widget in (QLabel("Target VP"), self.abs_target, self.abs_wait):
             abs_row.addWidget(widget)
@@ -231,7 +243,7 @@ class MotorTestPage(QWidget):
 
     def _update_rel_cm(self):
         geometry = self.window.config.track_geometry
-        flag = "" if "steps_per_cm" in geometry.calibrated else " (scale uncalibrated)"
+        flag = "" if "steps_per_cm" in geometry.calibrated else " (uncal.)"
         self.rel_cm.setText(f"= {self.rel_steps.value() / geometry.steps_per_cm:.2f} cm{flag}")
 
     def _stations_tab(self) -> QWidget:
@@ -253,7 +265,7 @@ class MotorTestPage(QWidget):
         self.stations.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         layout.addWidget(self.stations, 1)
         row = QHBoxLayout()
-        self.station_wait = QCheckBox("Go & wait (GF)")
+        self.station_wait = QCheckBox("Go && wait (GF)")
         go = button("Go to station", "primary"); go.clicked.connect(self.go_to_station)
         teach = button("Set station to current position"); teach.clicked.connect(self.teach_station)
         edit = button("Edit cm…"); edit.clicked.connect(self.edit_station)
