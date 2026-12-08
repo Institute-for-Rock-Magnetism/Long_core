@@ -15,7 +15,7 @@ from zipfile import ZipFile
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QSettings, Qt
+from PySide6.QtCore import QCoreApplication, QSettings, Qt, QTimer
 from PySide6.QtWidgets import QDialog, QPushButton
 import pytest
 import serial
@@ -170,7 +170,8 @@ def test_confirmed_update_stages_helper_under_modal(
     monkeypatch, make_updater, signed_release, fail_launch,
 ):
     launched, quit_requests, dialogs = [], [], []
-    monkeypatch.setattr(QCoreApplication, "quit", lambda: quit_requests.append(True))
+    if fail_launch:
+        monkeypatch.setattr(QCoreApplication, "quit", lambda: quit_requests.append(True))
 
     def runner(command):
         launched.append(command)
@@ -192,10 +193,20 @@ def test_confirmed_update_stages_helper_under_modal(
     assert updater.state.status == "ready"
     updater.install()
     updater.install()
-    pump_until(lambda: not updater._jobs)
+    if fail_launch:
+        pump_until(lambda: not updater._jobs)
+    else:
+        watchdog = QTimer()
+        watchdog.setSingleShot(True)
+        watchdog.timeout.connect(lambda: APP.exit(1))
+        watchdog.start(4000)
+        try:
+            assert APP.exec() == 0, "The install did not let Qt quit"
+        finally:
+            watchdog.stop()
     assert dialogs == [(True, True, Qt.WindowModality.ApplicationModal, [])]
     assert len(launched) == 1
-    assert updater._install_progress.isVisible() is not fail_launch
+    assert not updater._install_progress.isVisible()
     if fail_launch:
         assert updater.state.status == "error"
         assert not quit_requests
@@ -205,7 +216,7 @@ def test_confirmed_update_stages_helper_under_modal(
     assert script.name == "install.cmd" and script.is_file()
     staged_exe, = script.parent.rglob("Long Core Control.exe")
     assert staged_exe.read_bytes() == b"new build"
-    assert quit_requests == [True]
+    assert updater._install_progress.windowModality() == Qt.WindowModality.NonModal
 
 
 @pytest.mark.parametrize(

@@ -31,6 +31,8 @@ class DesktopWorkflowTests(unittest.TestCase):
             self.window.engine.abort()
             pump_until(lambda: not self.window.engine.active)
         self.window.close()
+        self.window.deleteLater()
+        APP.processEvents()
         self.temp.cleanup()
 
     def add_recipe(self):
@@ -101,3 +103,102 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertEqual(page.table.item(list(Subsystem).index(Subsystem.SQUID), 4).text(), "OK")
         self.assertEqual(len(list((self.repo.directory/"probes").glob("*.json"))), 1)
         self.assertEqual(transport.writes, (b"ZSSA\r",))
+
+    def test_header_update_button_opens_popover(self):
+        from PySide6.QtCore import QSettings
+        from PySide6.QtGui import QPalette
+        from PySide6.QtWidgets import QFrame
+        from long_core_gui import __version__
+        from long_core_gui.labupdate.qt import CheckUpdatesButton
+        from long_core_gui.services.updates import InstrumentUpdater, long_core_busy_reason, update_config
+        from long_core_gui.ui.theme import APP_STYLE
+
+        def forbidden_opener(*_args, **_kwargs):
+            raise AssertionError("UI test must not access the network")
+
+        self.assertIsNone(self.window.update_button)
+        previous_style = APP.styleSheet()
+        APP.setStyleSheet(APP_STYLE)
+        settings = QSettings(str(Path(self.temp.name) / "updates.ini"), QSettings.Format.IniFormat)
+        updater = InstrumentUpdater(
+            update_config(), __version__, self.window,
+            busy_reason=lambda: long_core_busy_reason(self.window),
+            opener=forbidden_opener,
+            preview="available",
+            settings=settings,
+        )
+        try:
+            self.window.attach_updater(updater)
+            APP.processEvents()
+            button = self.window.update_button
+            topbar = self.window.findChild(QFrame, "topbar")
+            self.assertIs(self.window.updater, updater)
+            self.assertIsInstance(button, CheckUpdatesButton)
+            self.assertIsNotNone(topbar)
+            self.assertIn(button, topbar.findChildren(CheckUpdatesButton))
+            self.assertTrue(button.isVisible())
+            self.assertTrue(button.property("badge"))
+            self.assertEqual(button.toolTip(), f"Check for updates (v{__version__})")
+            surface = button.popover.palette().color(QPalette.ColorRole.Button)
+            ink = button.popover.palette().color(QPalette.ColorRole.WindowText)
+            self.assertEqual(surface.alpha(), 255)
+            self.assertGreater(surface.lightness(), 200)
+            self.assertLess(ink.lightness(), 100)
+
+            self.assertFalse(button.popover.isVisible())
+            button.click()
+            APP.processEvents()
+            self.assertTrue(button.popover.isVisible())
+            self.assertIn("2.0.0", button.popover.status.text())
+            self.assertEqual(button.popover.notes.text(), "Release notes")
+
+            button.click()
+            APP.processEvents()
+            self.assertFalse(button.popover.isVisible())
+        finally:
+            updater.shutdown()
+            APP.setStyleSheet(previous_style)
+
+    def test_attach_updater_replaces_button_and_keeps_tooltip_on_offline_check(self):
+        from urllib.error import URLError
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QFrame
+        from long_core_gui import __version__
+        from long_core_gui.labupdate.qt import CheckUpdatesButton
+        from long_core_gui.services.updates import InstrumentUpdater, long_core_busy_reason, update_config
+
+        def offline_opener(*_args, **_kwargs):
+            raise URLError("offline")
+
+        settings = QSettings(str(Path(self.temp.name) / "updates-offline.ini"), QSettings.Format.IniFormat)
+        first = InstrumentUpdater(
+            update_config(), __version__, self.window,
+            busy_reason=lambda: long_core_busy_reason(self.window),
+            opener=offline_opener,
+            preview="idle",
+            settings=settings,
+        )
+        second = InstrumentUpdater(
+            update_config(), __version__, self.window,
+            busy_reason=lambda: long_core_busy_reason(self.window),
+            opener=offline_opener,
+            settings=settings,
+        )
+        try:
+            self.window.attach_updater(first)
+            self.window.attach_updater(second)
+            APP.processEvents()
+            topbar = self.window.findChild(QFrame, "topbar")
+            buttons = topbar.findChildren(CheckUpdatesButton)
+            self.assertEqual(len(buttons), 1)
+            button = buttons[0]
+            self.assertIs(button, self.window.update_button)
+            button.click()
+            pump_until(lambda: not second._jobs)
+            APP.processEvents()
+            self.assertTrue(button.popover.isVisible())
+            self.assertEqual(second.state.status, "error")
+            self.assertEqual(button.toolTip(), f"Check for updates (v{__version__})")
+        finally:
+            first.shutdown()
+            second.shutdown()

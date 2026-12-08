@@ -72,9 +72,9 @@ def create_application(argv: list[str] | None = None) -> tuple[QApplication, Mai
     )
     repository = WorkspaceRepository(home / config.data_directory)
     window = MainWindow(config=config, repository=repository, logger=logger)
-    window.updater = InstrumentUpdater(
+    window.attach_updater(InstrumentUpdater(
         update_config(), __version__, window, busy_reason=lambda: long_core_busy_reason(window)
-    )
+    ))
     window.config_path = config_path
     if startup_warning:
         QMessageBox.warning(

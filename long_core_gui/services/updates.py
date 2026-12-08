@@ -99,6 +99,14 @@ class InstrumentUpdater(Updater):
             return
         super().install()
 
+    @Slot(object)
+    def _result(self, event):
+        if event[0] == "installed" and self._install_progress is not None:
+            # The dialog rejects close events, so hide it before Qt tries to quit.
+            self._install_progress.hide()
+            self._install_progress.setWindowModality(Qt.WindowModality.NonModal)
+        super()._result(event)
+
     def _confirm_install(self, version):
         answer = QMessageBox.question(
             self._dialog_parent,
