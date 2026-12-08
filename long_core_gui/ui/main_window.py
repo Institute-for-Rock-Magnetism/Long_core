@@ -130,6 +130,8 @@ class MainWindow(QMainWindow):
         self.refresh_all()
 
     def show_page(self, name: str) -> None:
+        if name != "Commissioning" and self.pages["Commissioning"].track_busy:
+            name = "Commissioning"
         self.stack.setCurrentWidget(self.pages[name])
         self.page_location.setText(name)
         for page_name, control in self.nav_buttons.items(): control.setChecked(page_name == name)
@@ -242,7 +244,12 @@ class MainWindow(QMainWindow):
             self.close()
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.pages["Commissioning"].busy:
+        commissioning = self.pages["Commissioning"]
+        if commissioning.track_busy:
+            self.show_page("Commissioning")
+            event.ignore()
+            return
+        if commissioning.busy:
             QMessageBox.information(self, "Probe in progress", "Wait for the serial probe to finish before closing.")
             event.ignore(); return
         if self.engine.active:
@@ -253,4 +260,5 @@ class MainWindow(QMainWindow):
             self.engine.abort()
             event.ignore()
             return
+        commissioning.close_track()
         self._persist(); event.accept()

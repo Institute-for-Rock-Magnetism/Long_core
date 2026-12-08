@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Mapping
 
 APPLICATION_CONFIG_VERSION = 1
-INSTRUMENT_CONFIG_VERSION = 1
+INSTRUMENT_CONFIG_VERSION = 2
+TRACK_PORT = "COM4"
 
 
 class ConfigValidationError(ValueError):
@@ -25,8 +26,36 @@ class Subsystem(str, Enum):
     FURNACE = "FURNACE"
 
 
+@dataclass(frozen=True, slots=True)
+class TrackCommissioningLimits:
+    min_relative_steps: int = 10
+    max_relative_steps: int = 2000
+    min_accel_decel: int = 20
+    max_speed: int = 2000
+
+    def __post_init__(self) -> None:
+        bounds = {
+            "min_relative_steps": (10, 2000),
+            "max_relative_steps": (self.min_relative_steps, 2000),
+            "min_accel_decel": (20, 127),
+            "max_speed": (50, 2000),
+        }
+        for name, (low, high) in bounds.items():
+            value = getattr(self, name)
+            if type(value) is not int or not low <= value <= high:
+                raise ConfigValidationError(f"{name} must be an integer between {low} and {high}")
+            if name.endswith("_steps") and value % 10:
+                raise ConfigValidationError(f"{name} must be a multiple of 10")
+
+
 def _default_profiles() -> dict[Subsystem, "SerialProfile"]:
-    return {subsystem: SerialProfile() for subsystem in Subsystem}
+    profiles = {subsystem: SerialProfile() for subsystem in Subsystem}
+    # Live read-only probe capture in AGENTS.md, 2026-12-08.
+    profiles[Subsystem.SQUID] = SerialProfile(
+        port="COM3", baudrate=1200, write_prefix="\r", read_terminator="\r",
+    )
+    profiles[Subsystem.TRACK] = SerialProfile(port=TRACK_PORT, baudrate=1200)
+    return profiles
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +73,10 @@ class SerialProfile:
     read_terminator: str = "\r\n"
     write_terminator: str = "\r"
     encoding: str = "ascii"
+    write_prefix: str = ""
+    # Routing information supplied by the owning config, including after a port edit.
+    subsystem: Subsystem | None = field(default=None, repr=False, compare=False)
+    track_port: str | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.port is not None and (not isinstance(self.port, str) or not self.port.strip()):
@@ -66,7 +99,7 @@ class SerialProfile:
             or self.inter_byte_timeout < 0
         ):
             raise ConfigValidationError("inter_byte_timeout must be non-negative or None")
-        for name in ("read_terminator", "write_terminator"):
+        for name in ("read_terminator", "write_terminator", "write_prefix"):
             value = getattr(self, name)
             if not isinstance(value, str):
                 raise ConfigValidationError(f"{name} must be text")
@@ -91,6 +124,7 @@ class SerialProfile:
             "inter_byte_timeout": self.inter_byte_timeout,
             "read_terminator": self.read_terminator,
             "write_terminator": self.write_terminator,
+            "write_prefix": self.write_prefix,
             "encoding": self.encoding,
         }
 
@@ -98,7 +132,7 @@ class SerialProfile:
     def from_dict(cls, data: Mapping[str, Any]) -> "SerialProfile":
         if not isinstance(data, Mapping):
             raise ConfigValidationError("serial profile must be an object")
-        allowed = set(cls.__dataclass_fields__)
+        allowed = set(cls.__dataclass_fields__) - {"subsystem", "track_port"}
         unknown = set(data) - allowed
         if unknown:
             raise ConfigValidationError(f"unknown serial profile fields: {sorted(unknown)}")
@@ -106,6 +140,14 @@ class SerialProfile:
             return cls(**dict(data))
         except TypeError as exc:
             raise ConfigValidationError("invalid serial profile") from exc
+
+
+# Keep the v1 factory settings fixed so later defaults cannot change migration.
+_V1_DEFAULT_SERIAL_PROFILE = SerialProfile(
+    port=None, baudrate=9600, bytesize=8, parity="N", stopbits=1.0,
+    read_timeout=1.0, write_timeout=1.0, inter_byte_timeout=None,
+    read_terminator="\r\n", write_terminator="\r", encoding="ascii", write_prefix="",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +180,11 @@ class InstrumentConfig:
         if missing:
             names = ", ".join(sorted(item.value for item in missing))
             raise ConfigValidationError(f"missing serial profiles: {names}")
-        object.__setattr__(self, "profiles", normalized)
+        track_port = normalized[Subsystem.TRACK].port
+        object.__setattr__(self, "profiles", {
+            subsystem: replace(profile, subsystem=subsystem, track_port=track_port)
+            for subsystem, profile in normalized.items()
+        })
 
     def profile(self, subsystem: Subsystem | str) -> SerialProfile:
         key = subsystem if isinstance(subsystem, Subsystem) else Subsystem(subsystem.upper())
@@ -160,17 +206,30 @@ class InstrumentConfig:
         unknown = set(data) - {"version", "profiles"}
         if unknown:
             raise ConfigValidationError(f"unknown instrument config fields: {sorted(unknown)}")
+        version = data.get("version", 0)
         raw_profiles = data.get("profiles")
         if not isinstance(raw_profiles, Mapping):
             raise ConfigValidationError("instrument profiles must be an object")
+        defaults = _default_profiles() if version == 1 else {}
         profiles: dict[Subsystem, SerialProfile] = {}
         for name, raw_profile in raw_profiles.items():
             try:
                 subsystem = Subsystem(str(name).upper())
             except ValueError as exc:
                 raise ConfigValidationError(f"unknown subsystem: {name}") from exc
-            profiles[subsystem] = SerialProfile.from_dict(raw_profile)
-        return cls(version=data.get("version", 0), profiles=profiles)
+            profile = SerialProfile.from_dict(raw_profile)
+            if version == 1 and "write_prefix" not in raw_profile:
+                if (
+                    subsystem in {Subsystem.SQUID, Subsystem.TRACK}
+                    and profile == _V1_DEFAULT_SERIAL_PROFILE
+                ):
+                    profile = defaults[subsystem]
+                elif subsystem is Subsystem.SQUID:
+                    profile = replace(profile, write_prefix="\r")
+            profiles[subsystem] = profile
+        if version == 1:
+            version = INSTRUMENT_CONFIG_VERSION
+        return cls(version=version, profiles=profiles)
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +247,7 @@ class ApplicationConfig:
     log_max_bytes: int = 5_000_000
     log_backup_count: int = 5
     instruments: InstrumentConfig = field(default_factory=InstrumentConfig)
+    track_commissioning: TrackCommissioningLimits = field(default_factory=TrackCommissioningLimits)
 
     def __post_init__(self) -> None:
         if self.version != APPLICATION_CONFIG_VERSION:
@@ -214,6 +274,8 @@ class ApplicationConfig:
             raise ConfigValidationError("log_backup_count must be a non-negative integer")
         if not isinstance(self.instruments, InstrumentConfig):
             raise ConfigValidationError("instruments must be an InstrumentConfig")
+        if not isinstance(self.track_commissioning, TrackCommissioningLimits):
+            raise ConfigValidationError("track_commissioning must be TrackCommissioningLimits")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -227,6 +289,10 @@ class ApplicationConfig:
             "log_max_bytes": self.log_max_bytes,
             "log_backup_count": self.log_backup_count,
             "instruments": self.instruments.to_dict(),
+            "track_commissioning": {
+                name: getattr(self.track_commissioning, name)
+                for name in TrackCommissioningLimits.__dataclass_fields__
+            },
         }
 
     @classmethod
@@ -241,6 +307,8 @@ class ApplicationConfig:
         if "instruments" in values:
             values["instruments"] = InstrumentConfig.from_dict(values["instruments"])
         try:
+            if "track_commissioning" in values:
+                values["track_commissioning"] = TrackCommissioningLimits(**values["track_commissioning"])
             return cls(**values)
         except TypeError as exc:
             raise ConfigValidationError("invalid application config") from exc

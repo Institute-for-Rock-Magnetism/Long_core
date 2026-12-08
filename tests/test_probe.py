@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from long_core_gui.infrastructure.config import ConfigValidationError, SerialProfile, Subsystem
+from long_core_gui.infrastructure.config import ConfigValidationError, InstrumentConfig, SerialProfile, Subsystem
 from long_core_gui.infrastructure.legacy_setup import (
     SETUP_FILE_NAME, MachineConfig, find_setup_file, store_setup_file,
 )
@@ -46,8 +47,8 @@ class TestProbePlans:
 
 class TestProbeSession:
     def test_session_runs_plan_and_captures_bytes(self):
-        profile = _profile()
-        transport = SimulatedSerialTransport(profile, responses=["FR SL       "])
+        profile = InstrumentConfig().profile(Subsystem.SQUID)
+        transport = SimulatedSerialTransport(profile, responses=["F1 R1 SE LC\r"])
         session = ProbeSession(Subsystem.SQUID, transport)
         capture = session.run()
         assert capture.subsystem == "SQUID"
@@ -55,9 +56,31 @@ class TestProbeSession:
         step = capture.steps[0]
         assert step.command == "ZSSA"
         assert step.ok
-        assert step.rx_text == "FR SL       "
-        assert transport.writes[0] == b"ZSSA\r"
+        assert step.rx_text == "F1 R1 SE LC\r"
+        assert step.rx_hex == b"F1 R1 SE LC\r".hex(" ")
+        assert step.tx_hex == b"\rZSSA\r".hex(" ")
+        assert transport.writes == (b"\rZSSA\r",)
         assert step.rx_bytes == 12
+
+    @pytest.mark.parametrize("id_reads", [("35\r\n", "106\r\n"), ("35\r\n106\r\n",)])
+    def test_track_captures_both_id_lines_before_polling(self, id_reads):
+        profile = InstrumentConfig().profile(Subsystem.TRACK)
+        transport = SimulatedSerialTransport(profile, responses=[*id_reads, "1\r\n"])
+        capture = ProbeSession(Subsystem.TRACK, transport).run()
+        assert capture.ok
+        identify, poll = capture.steps
+        assert identify.rx_text == "35\r\n106\r\n"
+        assert identify.rx_hex == b"35\r\n106\r\n".hex(" ")
+        assert poll.rx_text == "1\r\n"
+        assert transport.writes == (b"?\r", b"%\r")
+
+    def test_track_partial_id_is_visible_and_fails(self):
+        profile = InstrumentConfig().profile(Subsystem.TRACK)
+        transport = SimulatedSerialTransport(profile, responses=["35\r\n", "", "1\r\n"])
+        identify, poll = ProbeSession(Subsystem.TRACK, transport).run().steps
+        assert identify.rx_text == "35\r\n"
+        assert not identify.ok
+        assert poll.ok
 
     def test_wrong_reply_length_marks_step_failed(self):
         transport = SimulatedSerialTransport(_profile(), responses=["short"])
@@ -65,6 +88,13 @@ class TestProbeSession:
         capture = session.run()
         assert not capture.steps[0].ok
         assert "expected 12 reply bytes" in capture.steps[0].note
+
+    def test_wrong_status_markers_fail_even_with_correct_wire_length(self):
+        profile = InstrumentConfig().profile(Subsystem.SQUID)
+        transport = SimulatedSerialTransport(profile, responses=["F1 X1 SE LC\r"])
+        step = ProbeSession(Subsystem.SQUID, transport).run().steps[0]
+        assert not step.ok
+        assert "expected 'R' marker" in step.note
 
     def test_transport_error_is_captured(self):
         class Broken(SimulatedSerialTransport):
@@ -81,6 +111,32 @@ class TestProbeSession:
         session = ProbeSession(Subsystem.SQUID, transport)
         with pytest.raises(ProbeCommandDenied):
             session.run([ProbeStep("evil", "DERU")])
+
+    def test_squid_plan_cannot_open_the_track_port(self):
+        transport = SimulatedSerialTransport(_profile(port="COM4"))
+        with pytest.raises(ProbeCommandDenied):
+            ProbeSession(Subsystem.SQUID, transport).run()
+        assert transport.writes == ()
+
+    def test_squid_profile_cannot_be_repointed_to_the_configured_track_port(self):
+        config = InstrumentConfig()
+        profiles = {**config.profiles, Subsystem.TRACK: SerialProfile(port="COM9")}
+        squid = InstrumentConfig(profiles=profiles).profile(Subsystem.SQUID)
+        transport = SimulatedSerialTransport(replace(squid, port="com9"))
+        with pytest.raises(ProbeCommandDenied):
+            ProbeSession(Subsystem.SQUID, transport).run()
+        assert transport.writes == ()
+
+    @pytest.mark.parametrize("subsystem, port", [(Subsystem.TRACK, "COM9"), (Subsystem.SQUID, "com4")])
+    def test_custom_squid_command_cannot_target_track(self, subsystem, port):
+        class MustNotOpen(SimulatedSerialTransport):
+            def open(self):
+                pytest.fail("unsafe probe attempted to open the port")
+
+        transport = MustNotOpen(_profile(port=port))
+        with pytest.raises(ProbeCommandDenied):
+            ProbeSession(subsystem, transport).run_custom("zssa")
+        assert transport.writes == ()
 
     def test_custom_command_is_recorded_separately(self):
         transport = SimulatedSerialTransport(_profile(), responses=["DONE"])

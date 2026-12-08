@@ -8,6 +8,7 @@ from long_core_gui.infrastructure.protocols import (
 from long_core_gui.infrastructure.squid import (
     AxisVector, SquidReplyError, acquisition_plan, calculate_measurement,
     normalize_x_analog_reply, parse_counter_reply, parse_status_reply,
+    verify_connection_reply,
 )
 
 
@@ -20,13 +21,15 @@ class SquidProtocolTests(unittest.TestCase):
         self.assertEqual(SquidCommands.feedback(Axis.ALL, SquidFeedback.PULSE_RESET), "ACLP")
 
     def test_status_reply_decoding_is_strict(self) -> None:
-        status = parse_status_reply("F1?RT?SE?LO?")
+        status = verify_connection_reply("F1 R1 SE LC\r")
         self.assertEqual(status.filter, SquidFilter.HZ_1)
-        self.assertEqual(status.range, SquidRange.X10)
+        self.assertEqual(status.range, SquidRange.X1)
         self.assertEqual(status.slew, SquidSlew.ENABLE_FAST)
-        self.assertEqual(status.feedback, SquidFeedback.OPEN)
-        with self.assertRaises(SquidReplyError):
-            parse_status_reply("F1?RT?BAD")
+        self.assertEqual(status.feedback, SquidFeedback.CLOSE)
+        self.assertEqual(parse_status_reply("F1 R1 SE LC"), status)
+        for malformed in ("F1 R1 SE", "F1 X1 SE LC", "F1 R1 SX LC", "F1?R1 SE LC", "F1 R1 SE LC\r\n"):
+            with self.subTest(reply=malformed), self.assertRaises(SquidReplyError):
+                parse_status_reply(malformed)
 
     def test_numeric_parsing_and_ac_normalization(self) -> None:
         self.assertEqual(parse_counter_reply("-123\r"), -123)

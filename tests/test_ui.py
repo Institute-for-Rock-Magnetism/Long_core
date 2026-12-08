@@ -75,7 +75,7 @@ class DesktopWorkflowTests(unittest.TestCase):
         page.save_configuration()
         restored = load_application_config(self.window.config_path)
         self.assertEqual(restored.instruments.profile(Subsystem.SQUID).port, "COM42")
-        self.assertIsNone(restored.instruments.profile(Subsystem.TRACK).port)
+        self.assertEqual(restored.instruments.profile(Subsystem.TRACK).port, "COM4")
 
     def test_close_waits_for_worker_and_marks_aborted_run(self):
         self.add_recipe()
@@ -88,16 +88,15 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertEqual(self.repo.list_runs()[0]["state"], "Aborted")
     def test_background_probe_uses_capture_and_releases_thread(self):
         from dataclasses import replace
-        from long_core_gui.infrastructure import SerialProfile
         from long_core_gui.infrastructure.serial_transport import SimulatedSerialTransport
         self.window.config = replace(self.window.config, hardware_enabled=True)
         page = self.window.pages["Commissioning"]
-        profile = SerialProfile(port="COM1")
-        transport = SimulatedSerialTransport(profile, responses=["FR SL       "])
+        profile = self.window.config.instruments.profile(Subsystem.SQUID)
+        transport = SimulatedSerialTransport(profile, responses=["F1 R1 SE LC\r"])
         with patch("long_core_gui.ui.commissioning.PySerialTransport", return_value=transport):
             page._start_probe(Subsystem.SQUID, profile)
             self.assertTrue(page.busy)
             pump_until(lambda: not page.busy)
         self.assertEqual(page.table.item(list(Subsystem).index(Subsystem.SQUID), 4).text(), "OK")
         self.assertEqual(len(list((self.repo.directory/"probes").glob("*.json"))), 1)
-        self.assertEqual(transport.writes, (b"ZSSA\r",))
+        self.assertEqual(transport.writes, (b"\rZSSA\r",))

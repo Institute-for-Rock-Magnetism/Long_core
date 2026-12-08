@@ -12,6 +12,7 @@ from .config import (
     InstrumentConfig,
     SerialProfile,
     Subsystem,
+    TrackCommissioningLimits,
 )
 from .persistence import (
     ConfigCorruptionError,
@@ -23,6 +24,7 @@ from .persistence import (
 )
 from .serial_transport import (
     DisconnectedTransport,
+    MotionAuthorization,
     PySerialTransport,
     SerialTransport,
     SimulatedSerialTransport,
@@ -30,6 +32,7 @@ from .serial_transport import (
     TransportError,
     create_transport,
 )
+from .simulated_smc25 import SimulatedSmc25
 from .squid import (
     AxisVector,
     SquidCommandStep,
@@ -55,15 +58,18 @@ __all__ = [
     "DisconnectedTransport",
     "InstrumentConfig",
     "JsonFormatter",
+    "MotionAuthorization",
     "PySerialTransport",
     "SerialProfile",
     "SerialTransport",
     "SimulatedSerialTransport",
+    "SimulatedSmc25",
     "SquidCommandStep",
     "SquidMeasurement",
     "SquidReplyError",
     "SquidStatusReply",
     "Subsystem",
+    "TrackCommissioningLimits",
     "TransportDisconnectedError",
     "TransportError",
     "atomic_write_json",

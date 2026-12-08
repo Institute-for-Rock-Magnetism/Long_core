@@ -32,27 +32,70 @@ from long_core_gui.infrastructure.serial_transport import (
     DisconnectedTransport,
     PySerialTransport,
     SimulatedSerialTransport,
+    TrackCommandDenied,
     TransportDisconnectedError,
     create_transport,
 )
+
+
+def _v1_factory_profiles() -> dict:
+    profile = {
+        "port": None,
+        "baudrate": 9600,
+        "bytesize": 8,
+        "parity": "N",
+        "stopbits": 1.0,
+        "read_timeout": 1.0,
+        "write_timeout": 1.0,
+        "inter_byte_timeout": None,
+        "read_terminator": "\r\n",
+        "write_terminator": "\r",
+        "encoding": "ascii",
+    }
+    return {subsystem.value: profile.copy() for subsystem in Subsystem}
 
 
 class ConfigTests(unittest.TestCase):
     def test_default_config_is_safe_and_has_every_subsystem(self) -> None:
         config = ApplicationConfig()
         self.assertTrue(config.simulation_mode)
+        self.assertFalse(config.hardware_enabled)
         self.assertEqual(set(config.instruments.profiles), set(Subsystem))
-        self.assertTrue(all(profile.port is None for profile in config.instruments.profiles.values()))
+        for subsystem, port, prefix, read_end in (
+            (Subsystem.SQUID, "COM3", "\r", "\r"),
+            (Subsystem.TRACK, "COM4", "", "\r\n"),
+        ):
+            with self.subTest(subsystem=subsystem):
+                profile = config.instruments.profile(subsystem)
+                self.assertEqual(profile.port, port)
+                self.assertEqual((profile.baudrate, profile.bytesize, profile.parity, profile.stopbits),
+                                 (1200, 8, "N", 1))
+                self.assertEqual((profile.write_prefix, profile.write_terminator, profile.read_terminator),
+                                 (prefix, "\r", read_end))
+        for subsystem in set(Subsystem) - {Subsystem.SQUID, Subsystem.TRACK}:
+            self.assertIsNone(config.instruments.profile(subsystem).port)
 
     def test_config_round_trip(self) -> None:
         profiles = {subsystem: SerialProfile() for subsystem in Subsystem}
         profiles[Subsystem.SQUID] = SerialProfile(
-            port="/dev/ttyUSB0", baudrate=19200, read_terminator="\r"
+            port="/dev/ttyUSB0", baudrate=19200, write_prefix="\r", read_terminator="\r"
         )
         config = ApplicationConfig(
             simulation_mode=False,
             instruments=InstrumentConfig(profiles=profiles),
         )
+        self.assertEqual(ApplicationConfig.from_dict(config.to_dict()), config)
+
+    def test_v1_instrument_config_migrates_prefix_and_keeps_saved_settings(self) -> None:
+        profiles = _v1_factory_profiles()
+        profiles["SQUID"]["write_timeout"] = 2.0
+        profiles["TRACK"]["read_timeout"] = 2.0
+        config = ApplicationConfig.from_dict({"instruments": {"version": 1, "profiles": profiles}})
+        self.assertEqual(config.instruments.profile(Subsystem.SQUID).to_dict(),
+                         {**profiles["SQUID"], "write_prefix": "\r"})
+        self.assertEqual(config.instruments.profile(Subsystem.TRACK).to_dict(),
+                         {**profiles["TRACK"], "write_prefix": ""})
+        self.assertEqual(config.to_dict()["instruments"]["version"], 2)
         self.assertEqual(ApplicationConfig.from_dict(config.to_dict()), config)
 
     def test_invalid_serial_and_version_are_rejected(self) -> None:
@@ -61,10 +104,21 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigValidationError):
             SerialProfile(parity="invalid")
         with self.assertRaises(ConfigValidationError):
+            SerialProfile(write_prefix="é")
+        with self.assertRaises(ConfigValidationError):
             ApplicationConfig(version=999)
 
 
 class PersistenceTests(unittest.TestCase):
+    def test_load_v1_application_with_factory_profiles_updates_squid_and_track(self) -> None:
+        expected = ApplicationConfig(application_name="Saved v1 configuration")
+        saved = expected.to_dict()
+        saved["instruments"] = {"version": 1, "profiles": _v1_factory_profiles()}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "application.json"
+            path.write_text(json.dumps(saved), encoding="utf-8")
+            self.assertEqual(load_application_config(path), expected)
+
     def test_atomic_save_creates_backup_and_recovers_corruption(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
@@ -134,6 +188,21 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             transport.write("PSS\rPET")
 
+    def test_track_profile_blocks_squid_commands_and_unsafe_framing(self) -> None:
+        from dataclasses import replace
+
+        track = InstrumentConfig().profile(Subsystem.TRACK)
+        for profile, command in (
+            (replace(track, port="COM9"), "ALC"),
+            (SerialProfile(port=r"\\.\com4"), "ZSSA"),
+            (replace(track, write_prefix="S\r"), "?"),
+        ):
+            with self.subTest(profile=profile, command=command):
+                with SimulatedSerialTransport(profile) as transport:
+                    with self.assertRaises(TrackCommandDenied):
+                        transport.write(command)
+                    self.assertEqual(transport.writes, ())
+
 
 class ProtocolTests(unittest.TestCase):
     def test_irm_commands(self) -> None:
@@ -167,13 +236,13 @@ class ProtocolTests(unittest.TestCase):
             ArmCommands.select_axis("diagonal")
 
     def test_sample_handler_motion_and_validation(self) -> None:
-        # Recovered SMC25 command dictionary (2G Sample Handler Driver.vi)
-        self.assertEqual(SampleHandlerCommands.absolute_move(12.5), "P000012")
-        self.assertEqual(SampleHandlerCommands.relative_move(2), "N000002")
-        self.assertEqual(SampleHandlerCommands.acceleration(5), "A05")
-        self.assertEqual(SampleHandlerCommands.base_rate(500), "B0500")
+        # Anaheim command reference linked by the live SMC25 probe.
+        self.assertEqual(SampleHandlerCommands.absolute_move(12), "P12")
+        self.assertEqual(SampleHandlerCommands.relative_move(2), "N2")
+        self.assertEqual(SampleHandlerCommands.acceleration(5), "A5")
+        self.assertEqual(SampleHandlerCommands.base_rate(500), "B500")
         self.assertEqual(SampleHandlerCommands.maximum_speed(3000), "M3000")
-        self.assertEqual(SampleHandlerCommands.slew(1), "S1")
+        self.assertEqual(SampleHandlerCommands.slew(1), ("+", "S"))
         self.assertEqual(SampleHandlerCommands.go(), "G")
         self.assertEqual(SampleHandlerCommands.go_and_wait(), "GF")
         self.assertEqual(SampleHandlerCommands.poll(), "%")

@@ -10,12 +10,14 @@ Commands outside the allowlist raise ``ProbeCommandDenied``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from time import perf_counter
 from typing import Any, Iterable, Mapping, Sequence
 
 from .config import Subsystem
-from .serial_transport import SerialTransport, TransportError
+from .serial_transport import TRACK_READ_ONLY_COMMANDS, SerialTransport, TrackCommandDenied, TransportError
+from .squid import SquidReplyError, verify_connection_reply
 
 
 class ProbeError(RuntimeError):
@@ -35,6 +37,7 @@ class ProbeStep:
     description: str = ""
     expected_reply_bytes: int | None = None
     expected_marker: str | None = None
+    expected_reply_lines: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,9 +111,10 @@ class ProbeCapture:
 # --------------------------------------------------------------------------
 
 PROBE_PLANS: dict[Subsystem, tuple[ProbeStep, ...]] = {
+    # Live SQUID and SMC25 reply shapes are recorded in AGENTS.md (2026-12-08).
     Subsystem.SQUID: (
-        ProbeStep("all-status", "ZSSA", "complete X/Y/Z status; expected 12 bytes",
-                  expected_reply_bytes=12, expected_marker="FR SL"),
+        ProbeStep("all-status", "ZSSA", "Z-axis status, 11 characters followed by CR",
+                  expected_reply_bytes=12),
     ),
     Subsystem.MS: (
         ProbeStep("verify", "Z", "legacy verify/zero command; 6-byte reply expected",
@@ -119,8 +123,8 @@ PROBE_PLANS: dict[Subsystem, tuple[ProbeStep, ...]] = {
                   expected_reply_bytes=6),
     ),
     Subsystem.TRACK: (
-        ProbeStep("identify", "?", "SMC25 ID string"),
-        ProbeStep("poll", "%", "SMC25 poll reply"),
+        ProbeStep("identify", "?", "SMC25 ID string", expected_reply_lines=2),
+        ProbeStep("poll", "%", "SMC25 poll reply", expected_reply_lines=1),
     ),
     Subsystem.DG: (
         ProbeStep("status", "DSS", "degausser status reply"),
@@ -162,12 +166,13 @@ class ProbeSession:
 
     def run(self, steps: Sequence[ProbeStep] | None = None) -> ProbeCapture:
         plan = tuple(steps) if steps is not None else PROBE_PLANS[self.subsystem]
+        framed_plan = [(step, self._probe_frame(step.command, checked=True)) for step in plan]
         results: list[ProbeStepResult] = []
         started = datetime.now(timezone.utc).isoformat()
         try:
             self.transport.open()
-            for step in plan:
-                results.append(self._execute(step))
+            for step, tx in framed_plan:
+                results.append(self._execute(step, tx))
         except TransportError as exc:
             results.append(ProbeStepResult(
                 name="transport", command="", tx_hex="", rx_bytes=0, rx_hex="",
@@ -187,28 +192,26 @@ class ProbeSession:
 
     def custom(self, command: str, note: str = "operator-entered raw command") -> ProbeStepResult:
         """Send one operator-entered command (recorded as ``custom``)."""
-        if not isinstance(command, str) or not command.strip():
-            raise ProbeError("custom probe command must be non-empty text")
-        result = self._execute(ProbeStep("custom", command.strip(), note), checked=False)
+        step, tx = self._custom_step(command, note)
+        result = self._execute(step, tx)
         self._custom.append(result)
         return result
 
     def run_custom(self, command: str, note: str = "operator-entered raw command") -> ProbeCapture:
         """Open the transport, send one operator command, capture, close."""
-        if not isinstance(command, str) or not command.strip():
-            raise ProbeError("custom probe command must be non-empty text")
+        step, tx = self._custom_step(command, note)
         started = datetime.now(timezone.utc).isoformat()
         try:
             self.transport.open()
-            result = self.custom(command, note=note)
+            result = self._execute(step, tx)
         except TransportError as exc:
             result = ProbeStepResult(
                 name="custom", command=command, tx_hex="", rx_bytes=0, rx_hex="",
                 rx_text="", duration_ms=0, ok=False, note=str(exc),
             )
-            self._custom.append(result)
         finally:
             self.transport.close()
+        self._custom.append(result)
         return ProbeCapture(
             subsystem=self.subsystem.value,
             profile=self.transport.profile.to_dict(),
@@ -218,40 +221,62 @@ class ProbeSession:
             ok=result.ok,
         )
 
-    def _execute(self, step: ProbeStep, *, checked: bool = True) -> ProbeStepResult:
-        if checked:
-            allowed = _ALLOWED[self.subsystem]
-            if step.command not in allowed:
-                raise ProbeCommandDenied(
-                    f"{step.command!r} is not on the read-only probe allowlist for "
-                    f"{self.subsystem.value}"
-                )
-        from time import perf_counter
+    def _custom_step(self, command: str, note: str) -> tuple[ProbeStep, bytes]:
+        if not isinstance(command, str) or not command.strip():
+            raise ProbeError("custom probe command must be non-empty text")
+        command = command.strip()
+        lines = None
+        if self.transport._targets_track(self.subsystem):
+            lines = next((step.expected_reply_lines for step in PROBE_PLANS[Subsystem.TRACK]
+                          if step.command == command), 1)
+        step = ProbeStep("custom", command, note, expected_reply_lines=lines)
+        return step, self._probe_frame(command, checked=False)
 
-        try:
-            tx = self.transport._frame(step.command)  # framing used by the transport
-        except (ValueError, AttributeError):
-            tx = (step.command + self.transport.profile.write_terminator).encode(
-                self.transport.profile.encoding
+    def _probe_frame(self, command: str, *, checked: bool) -> bytes:
+        if checked and command not in _ALLOWED[self.subsystem]:
+            raise ProbeCommandDenied(
+                f"{command!r} is not on the read-only probe allowlist for {self.subsystem.value}"
             )
+        if self.transport._targets_track(self.subsystem) and command not in TRACK_READ_ONLY_COMMANDS:
+            raise ProbeCommandDenied(f"{command!r} is not a read-only TRACK probe")
+        try:
+            return self.transport._frame(command, subsystem=self.subsystem)
+        except TrackCommandDenied as exc:
+            raise ProbeCommandDenied(str(exc)) from exc
+
+    def _execute(self, step: ProbeStep, tx: bytes) -> ProbeStepResult:
         started_ms = perf_counter()
+        reply = ""
+        problems: list[str] = []
+        squid_status = self.subsystem is Subsystem.SQUID and step.command == "ZSSA"
         try:
             self.transport.write(step.command)
-            reply = self.transport.read_until()
-            ok = True
-            note = ""
+            if step.expected_reply_lines is not None:
+                for _ in range(step.expected_reply_lines):
+                    part = self.transport.read_raw_until()
+                    reply += part
+                    if not part.endswith("\r\n") or reply.count("\r\n") >= step.expected_reply_lines:
+                        break
+            elif squid_status:
+                reply = self.transport.read_raw_until()
+            else:
+                reply = self.transport.read_until()
         except TransportError as exc:
-            reply, ok, note = "", False, str(exc)
+            problems.append(str(exc))
         duration_ms = int(round((perf_counter() - started_ms) * 1000))
         raw = reply.encode(self.transport.profile.encoding, errors="replace")
-        problems: list[str] = []
         if step.expected_reply_bytes is not None and len(raw) != step.expected_reply_bytes:
-            ok = False
             problems.append(f"expected {step.expected_reply_bytes} reply bytes, got {len(raw)}")
         if step.expected_marker and step.expected_marker not in reply:
-            ok = False
             problems.append(f"expected marker {step.expected_marker!r} not found in reply")
-        note = "; ".join(([note] if note else []) + problems)
+        if step.expected_reply_lines is not None:
+            if reply.count("\r\n") != step.expected_reply_lines or not reply.endswith("\r\n"):
+                problems.append(f"expected {step.expected_reply_lines} CRLF-terminated reply lines")
+        if squid_status:
+            try:
+                verify_connection_reply(reply)
+            except SquidReplyError as exc:
+                problems.append(str(exc))
         return ProbeStepResult(
             name=step.name,
             command=step.command,
@@ -260,8 +285,8 @@ class ProbeSession:
             rx_hex=raw.hex(" "),
             rx_text=reply,
             duration_ms=duration_ms,
-            ok=ok,
-            note=note,
+            ok=not problems,
+            note="; ".join(problems),
         )
 
 

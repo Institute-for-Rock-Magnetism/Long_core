@@ -2,5 +2,6 @@
 
 from .run_engine import RunEngine
 from .storage import WorkspaceRepository
+from .track import TrackController
 
-__all__ = ["RunEngine", "WorkspaceRepository"]
+__all__ = ["RunEngine", "TrackController", "WorkspaceRepository"]

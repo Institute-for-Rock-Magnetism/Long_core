@@ -18,7 +18,7 @@ This module therefore provides what is useful before that sample exists:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import shutil
 from typing import Any, Mapping
@@ -79,18 +79,10 @@ class MachineConfig:
         if not isinstance(baudrate, int) or baudrate <= 0:
             raise ConfigValidationError("baudrate must be a positive integer")
         current = self.profiles[key]
-        profile = SerialProfile(
+        profile = replace(
+            current,
             port=PORT_NUMBER_TO_COM[port_number],
             baudrate=baudrate,
-            bytesize=current.bytesize,
-            parity=current.parity,
-            stopbits=current.stopbits,
-            read_timeout=current.read_timeout,
-            write_timeout=current.write_timeout,
-            inter_byte_timeout=current.inter_byte_timeout,
-            read_terminator=current.read_terminator,
-            write_terminator=current.write_terminator,
-            encoding=current.encoding,
         )
         profiles = dict(self.profiles)
         profiles[key] = profile

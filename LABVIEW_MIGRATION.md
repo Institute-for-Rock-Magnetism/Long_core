@@ -62,12 +62,35 @@ hardware adapter can be enabled, supply and independently verify:
 7. Known-good input files and expected output files for regression comparison.
 8. A supervised commissioning procedure with emergency-stop validation.
 
-Until those items are available, simulation is the only execution mode that
-runs automatically. The **Commissioning** page provides an operator-gated
-probe workflow: with `LONG_CORE_HARDWARE=1` it opens real serial ports only
-for strictly read-only ID/status/poll commands from the recovered command
-tables, and records raw hex/text captures for verifying parsers and framing.
-No motion, treatment, or high-power command is ever sent by a probe.
+Simulation is the only automatic execution mode. The **Commissioning** page
+offers read-only probe plans and a supervised **Track motor** panel. Real
+serial ports require `LONG_CORE_HARDWARE=1`. Probe captures record transmitted
+and received bytes in hex and text.
+
+### Track motor commissioning
+
+Use COM4 at 1200 baud, 8N1, with CR on transmit and CRLF on reply, as recorded
+in the [SMC25 probe capture](reconstructions/sample_handler/SMC25_PROBE_2026-12-08.md).
+Follow the [operator procedure](docs/MOTOR_COMMISSIONING.md) to check the
+identity and status, write and verify the profile, stage and verify `N`,
+confirm `G` separately, and then establish home with `H1`.
+
+The service defaults to relative moves of 10–2000 steps in multiples of 10,
+acceleration and deceleration settings of at least 20, and maximum speed at
+most 2000 pulses/s. The `track_commissioning` configuration can tighten
+these limits. The H1 search uses a 1000 pulses/s ceiling, reduced further
+if configured, and applies the commissioning ramp limits. The original
+`Find Home Switch.vi` used A10/D10 at velocity 1000.
+
+Operator confirmation authorizes exact frames on the open TRACK transport
+for up to 120 seconds. Closing the port, STOP (`Q`) and ABORT (`.`) revoke
+outstanding authorizations. STOP and ABORT write independently of a
+pending poll reply. The worker polls `%`, `VP` and `VG` at 0.25-second
+intervals and attempts ABORT on hard limits or failed motion monitoring.
+The watchdog uses three times the estimated motion time plus five seconds.
+Successful H1 requires poll 5 and VP within one step of zero. Absolute
+targets are gated on that home result in the current session. The panel
+provides relative staging and H1.
 
 ## Rewrite validation (0.3)
 
@@ -79,8 +102,8 @@ exercise the worker lifecycle and complete desktop simulation workflow. UI
 previews cover every page at two window sizes. Windows packaging uses an ICO;
 macOS packaging retains the ICNS.
 
-This is a complete operator workflow for simulation and serial commissioning,
-not a commissioned hardware replacement. Simulation does not model acquisition
-integration/traverse timing or treatment physics. The eight hardware evidence
-requirements above still apply to physical execution. Expert raw probes bypass
-the allowlist after explicit operator confirmation, as stated in the UI.
+The eight hardware evidence requirements above still apply to physical
+queue execution. Simulation approximates track motion and switch inputs.
+Expert raw probes require explicit operator confirmation. Custom probes
+targeting TRACK or COM4 accept only the verified read-only frames
+`?`, `%`, `VP`, `VG`, `VN`, `VI`, `VO`, `VA`, `VD`, `VB` and `VM`.

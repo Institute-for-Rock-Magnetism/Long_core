@@ -87,63 +87,86 @@ def _format_number(value: float) -> str:
     return format(value, ".9g")
 
 
+class Smc25PollCode(str, Enum):
+    NORMAL = "0"
+    ILLEGAL_COMMAND = "1"
+    OUT_OF_RANGE = "2"
+    INVALID_WHILE_MOVING = "3"
+    PROGRAM_ONLY = "4"
+    MOVE_COMPLETE = "5"
+    WAIT_COMPLETE = "6"
+    HARD_LIMIT = "7"
+    PROGRAM_COMPLETE = "8"
+    INDEXING = "G"
+
+
+# Verified reply forms in reconstructions/sample_handler/SMC25_PROBE_2026-12-08.md.
+SMC25_VERIFY_CODES = frozenset("PGNIOADBM")
+SMC25_COUNTER_MODULUS = 1 << 24
+
+
+def parse_smc25_poll(reply: str) -> Smc25PollCode:
+    try:
+        return Smc25PollCode(reply.strip())
+    except ValueError as exc:
+        raise ProtocolValidationError(f"unrecognized SMC25 poll reply {reply!r}") from exc
+
+
+def decode_smc25_position(value: int) -> int:
+    value = _integer(value, "position counter", 0, SMC25_COUNTER_MODULUS - 1)
+    return value - SMC25_COUNTER_MODULUS if value >= SMC25_COUNTER_MODULUS // 2 else value
+
+
+def encode_smc25_position(steps: int) -> int:
+    half = SMC25_COUNTER_MODULUS // 2
+    return _integer(steps, "signed position", -half, half - 1) % SMC25_COUNTER_MODULUS
+
+
 class SampleHandlerCommands:
-    """Exact 2G SMC25 command builders recovered from the driver enums.
+    """SMC25 commands using the Anaheim reference linked in the live probe record."""
 
-    The command dictionary is the recovered enum set of
-    ``2G Sample Handler Driver.vi``; each label carries the exact byte form,
-    e.g. ``Absolute move - Prrrrrr`` means ``P`` followed by six digits.
-    Legacy spellings (``Decelaration``, ``Deselct``) are preserved in the
-    enum names only; the bytes are spelled exactly.
-    """
-
-    MAX_RATE = 9999  # Bddd / Mddd / Azz fields are four/three digits
-    MAX_POSITION = 999_999  # Prrrrrr / Nrrrrrr fields are six digits
-
-    @staticmethod
-    def _field(value: float, digits: int, field: str) -> str:
-        value = _number(value, field, 0.0, 10**digits - 1)
-        return f"{value:.0f}".zfill(digits)
+    MAX_RATE = 12000
+    MAX_POSITION = SMC25_COUNTER_MODULUS - 1
 
     @staticmethod
     def abort() -> str:
         return "."
 
     @staticmethod
-    def absolute_move(position: float) -> str:
-        return f"P{SampleHandlerCommands._field(position, 6, 'position')}"
+    def absolute_move(position: int) -> str:
+        return f"P{_integer(position, 'position', 0, SampleHandlerCommands.MAX_POSITION)}"
 
     @staticmethod
-    def relative_move(distance: float) -> str:
-        return f"N{SampleHandlerCommands._field(distance, 6, 'distance')}"
+    def relative_move(distance: int) -> str:
+        return f"N{_integer(distance, 'distance', 0, SampleHandlerCommands.MAX_POSITION)}"
 
     @staticmethod
-    def acceleration(value: float) -> str:
-        return f"A{SampleHandlerCommands._field(value, 2, 'acceleration')}"
+    def acceleration(value: int) -> str:
+        return f"A{_integer(value, 'acceleration', 0, 127)}"
 
     @staticmethod
-    def base_rate(value: float) -> str:
-        return f"B{SampleHandlerCommands._field(value, 4, 'base_rate')}"
+    def base_rate(value: int) -> str:
+        return f"B{_integer(value, 'base_rate', 50, 5000)}"
 
     @staticmethod
-    def deceleration(value: float) -> str:
-        return f"D{SampleHandlerCommands._field(value, 2, 'deceleration')}"
+    def deceleration(value: int) -> str:
+        return f"D{_integer(value, 'deceleration', 0, 127)}"
 
     @staticmethod
-    def maximum_speed(value: float) -> str:
-        return f"M{SampleHandlerCommands._field(value, 4, 'maximum_speed')}"
+    def maximum_speed(value: int) -> str:
+        return f"M{_integer(value, 'maximum_speed', 50, SampleHandlerCommands.MAX_RATE)}"
 
     @staticmethod
-    def slow_jog_speed(value: float) -> str:
-        return f"J{SampleHandlerCommands._field(value, 2, 'slow_jog_speed')}"
+    def slow_jog_speed(value: int) -> str:
+        return f"J{_integer(value, 'slow_jog_speed', 0, 255)}"
 
     @staticmethod
     def hold_time(value: int) -> str:
-        return f"CH{_integer(value, 'hold_time', 0, 99)}"
+        return f"CH{_integer(value, 'hold_time', 0, 127)}"
 
     @staticmethod
-    def home(position: int = 1) -> str:
-        return f"H{_integer(position, 'home_position', 1, 2)}"
+    def home(mode: int = 1) -> str:
+        return f"H{_integer(mode, 'home mode', 0, 1)}"
 
     @staticmethod
     def crystal_frequency() -> str:
@@ -167,7 +190,7 @@ class SampleHandlerCommands:
 
     @staticmethod
     def remaining_steps() -> str:
-        return "G"
+        return "VG"
 
     @staticmethod
     def select_axis(axis: int) -> str:
@@ -175,33 +198,33 @@ class SampleHandlerCommands:
 
     @staticmethod
     def set_position_register(value: int) -> str:
-        return f"Z{_integer(value, 'position_register', 0, 999_999)}"
+        return f"Z{_integer(value, 'position_register', 0, SampleHandlerCommands.MAX_POSITION)}"
 
     @staticmethod
-    def slew(direction: int) -> str:
-        if direction not in {-1, 1}:
-            raise ProtocolValidationError("slew direction must be -1 or 1")
-        return f"S{direction}"
+    def direction(direction: int | str) -> str:
+        if isinstance(direction, str) and direction in {"+", "-"}:
+            return direction
+        if type(direction) is int and direction in {-1, 1}:
+            return "+" if direction == 1 else "-"
+        raise ProtocolValidationError("direction must be + or -")
+
+    @staticmethod
+    def slew(direction: int | str) -> tuple[str, str]:
+        return SampleHandlerCommands.direction(direction), "S"
 
     @staticmethod
     def stop() -> str:
         return "Q"
 
     @staticmethod
-    def input_pins(pins: int) -> str:
-        return f"I{_integer(pins, 'input_pins', 0, 99)},0"
-
-    @staticmethod
-    def output_pins(pins: int) -> str:
-        return f"O{_integer(pins, 'output_pins', 0, 99)},0"
-
-    @staticmethod
     def wait_period() -> str:
         return "W"
 
     @staticmethod
-    def verify() -> str:
-        return "V"
+    def verify(code: str) -> str:
+        if not isinstance(code, str) or code not in SMC25_VERIFY_CODES:
+            raise ProtocolValidationError("verify code must be P, G, N, I, O, A, D, B, or M")
+        return f"V{code}"
 
 
 class IrmCommands:

@@ -1,7 +1,7 @@
 """Fail-closed SQUID protocol parsing and acquisition math.
 
-This module implements only behavior confirmed in the LabVIEW 8.6 VIs and
-their extracted RSRC default-data arrays. It performs no serial I/O.
+Protocol evidence comes from the LabVIEW 8.6 VIs and the live read-only probe
+capture in AGENTS.md (2026-12-08). This module performs no serial I/O.
 """
 
 from __future__ import annotations
@@ -87,13 +87,16 @@ _STATUS_LAYOUT = {
 def parse_status_reply(
     reply: str, status: SquidStatus = SquidStatus.ALL
 ) -> SquidStatusReply:
-    """Decode the VI's three-byte segments and reject malformed markers/codes."""
+    """Decode status markers and codes, including the live all-status format."""
 
     if not isinstance(reply, str):
         raise SquidReplyError("status reply must be text")
     if status is SquidStatus.ALL:
-        if len(reply) != 12:
-            raise SquidReplyError("all-status reply must contain exactly 12 characters")
+        reply = reply.removesuffix("\r")
+        if len(reply) != 11:
+            raise SquidReplyError("all-status reply must contain exactly 11 status characters")
+        if any(reply[offset] != " " for offset in (2, 5, 8)):
+            raise SquidReplyError("all-status fields must be separated by spaces")
         values: dict[str, object] = {}
         for offset, category in zip(
             (0, 3, 6, 9),
@@ -121,7 +124,7 @@ def parse_status_reply(
 
 
 def verify_connection_reply(reply: str) -> SquidStatusReply:
-    """Validate the 12-byte reply required by the hard-coded ``ZSSA`` probe."""
+    """Validate the 11-character ``ZSSA`` status and its optional trailing CR."""
 
     return parse_status_reply(reply, SquidStatus.ALL)
 

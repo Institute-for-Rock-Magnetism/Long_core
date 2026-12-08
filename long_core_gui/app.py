@@ -24,6 +24,7 @@ from long_core_gui.infrastructure import (
     save_application_config,
     setup_structured_logging,
 )
+from long_core_gui.infrastructure.serial_transport import hardware_access_enabled
 from long_core_gui.services.storage import WorkspaceRepository
 from long_core_gui.ui.main_window import MainWindow
 from long_core_gui.ui.theme import APP_STYLE
@@ -57,8 +58,7 @@ def create_application(argv: list[str] | None = None) -> tuple[QApplication, Mai
         config = ApplicationConfig()
         startup_warning = str(exc)
     # Explicit operator consent: LONG_CORE_HARDWARE=1 enables port opening.
-    if os.environ.get("LONG_CORE_HARDWARE", "").strip() in {"1", "true", "TRUE"}:
-        config = replace(config, hardware_enabled=True)
+    config = replace(config, hardware_enabled=hardware_access_enabled())
     if not config_path.exists():
         save_application_config(config_path, config)
 
