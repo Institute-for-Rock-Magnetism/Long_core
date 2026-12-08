@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Callable
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMessageBox, QPlainTextEdit, QSpinBox, QTableWidget,
+    QLineEdit, QMessageBox, QPlainTextEdit, QScrollArea, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -22,7 +22,7 @@ from ..infrastructure.serial_transport import (
 )
 from ..infrastructure.simulated_smc25 import SimulatedSmc25
 from ..services.track import TrackController
-from .widgets import button, page_title
+from .widgets import button, configure_table, page_title, set_status_pill, status_pill
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -74,16 +74,30 @@ class CommissioningPage(QWidget):
         self._track_workers: dict[str, _TrackWorker] = {}
         self._track_capture_ok = True
         self._track_opened.connect(self.refresh, Qt.ConnectionType.QueuedConnection)
-        root = QVBoxLayout(self)
+        shell = QVBoxLayout(self)
+        shell.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        root = QVBoxLayout(content)
+        root.setContentsMargins(0, 0, 6, 0)
+        root.setSpacing(10)
+        shell.addWidget(scroll)
+        scroll.setWidget(content)
         heading, caption = page_title(
             "Commissioning",
             "Probe instruments with allowlisted ID/status commands and capture every byte. "
             "Expert raw commands bypass the allowlist and always require explicit confirmation.",
         )
-        root.addWidget(heading); root.addWidget(caption); root.addSpacing(10)
+        root.addWidget(heading); root.addWidget(caption); root.addSpacing(6)
 
         self.gate = QFrame(); self.gate.setObjectName("safetyCard")
         gate_layout = QHBoxLayout(self.gate)
+        gate_layout.setContentsMargins(14, 10, 14, 10)
+        gate_layout.setSpacing(10)
+        self.gate_pill = status_pill("SIMULATED", "simulated")
+        gate_layout.addWidget(self.gate_pill)
         self.gate_label = QLabel()
         self.gate_label.setWordWrap(True)
         gate_layout.addWidget(self.gate_label, 1)
@@ -94,14 +108,10 @@ class CommissioningPage(QWidget):
 
         self.table = QTableWidget(len(Subsystem), 5)
         self.table.setHorizontalHeaderLabels(
-            ["Subsystem", "Port", "Baud", "Probe commands", "Last result"]
+            ["Subsystem", "Port", "Baud (bps)", "Probe commands", "Last result"]
         )
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setDefaultSectionSize(42)
+        configure_table(self.table, row_height=40, stretch=True)
+        self.table.setMinimumHeight(len(Subsystem) * 40 + 42)
         self._ports = ["UNASSIGNED", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9"]
         self._port_controls: dict[Subsystem, QComboBox] = {}
         self._baud_controls: dict[Subsystem, QComboBox] = {}
@@ -145,6 +155,7 @@ class CommissioningPage(QWidget):
 
         self.log = QPlainTextEdit(); self.log.setReadOnly(True)
         self.log.setProperty("console", True)
+        self.log.setMinimumHeight(120)
         self.log.setPlaceholderText("Select a subsystem and run a probe to inspect transmitted and received bytes.")
         root.addWidget(self.log, 1)
         self.refresh()
@@ -154,10 +165,12 @@ class CommissioningPage(QWidget):
     def refresh(self) -> None:
         enabled = self.window.config.hardware_enabled
         if enabled:
+            set_status_pill(self.gate_pill, "LIVE", "live")
             self.gate_label.setText(
                 "Hardware mode is enabled. The Track motor panel controls COM4 with operator confirmation."
             )
         else:
+            set_status_pill(self.gate_pill, "SIMULATED", "simulated")
             self.gate_label.setText(
                 "The Track motor panel runs in simulation. Start the application with "
                 "LONG_CORE_HARDWARE=1 to commission COM4."
@@ -191,6 +204,7 @@ class CommissioningPage(QWidget):
         self.track_close = button("Close track")
         self.track_close.clicked.connect(self.close_track)
         self.track_status = QLabel("Open the track with Refresh.")
+        self.track_status.setObjectName("monoStatus")
         self.track_status.setWordWrap(True)
         status_row.addWidget(self.track_refresh)
         status_row.addWidget(self.track_close)
@@ -212,7 +226,9 @@ class CommissioningPage(QWidget):
         self.track_accel = self._track_spin(profile_row, "A", limits.min_accel_decel, 127, 50)
         self.track_decel = self._track_spin(profile_row, "D", limits.min_accel_decel, 127, 50)
         self.track_base = self._track_spin(profile_row, "B", 50, limits.max_speed, 100)
+        self.track_base.setSuffix(" st/s")
         self.track_speed = self._track_spin(profile_row, "M", 50, limits.max_speed, 200)
+        self.track_speed.setSuffix(" st/s")
         set_profile = button("Set profile")
         set_profile.clicked.connect(self._set_track_profile)
         profile_row.addWidget(set_profile)
@@ -220,6 +236,7 @@ class CommissioningPage(QWidget):
         self.track_steps = self._track_spin(
             move_row, "Steps", limits.min_relative_steps, limits.max_relative_steps, 100,
         )
+        self.track_steps.setSuffix(" st")
         self.track_steps.setSingleStep(10)
         self.track_direction = QComboBox()
         self.track_direction.addItems(["+", "-"])
@@ -232,8 +249,10 @@ class CommissioningPage(QWidget):
         self.track_go = button("GO", "primary")
         self.track_go.clicked.connect(self._go_track)
         move_row.addWidget(self.track_go)
-        move_row.addWidget(QLabel("First move + away from home, then - back."))
         move_row.addStretch()
+        move_hint = QLabel("First move + away from home, then - back.")
+        move_hint.setObjectName("mutedNote")
+        motion.insertWidget(2, move_hint)
         self.track_home_direction = QComboBox()
         self.track_home_direction.addItems(["-", "+"])
         self.track_home_direction.setAccessibleName("Home direction (toward home switch)")
@@ -247,11 +266,12 @@ class CommissioningPage(QWidget):
 
         stops = QHBoxLayout()
         self.track_result = QLabel()
+        self.track_result.setObjectName("monoStatus")
         self.track_result.setWordWrap(True)
         stops.addWidget(self.track_result, 1)
-        self.track_stop = button("STOP (Q)")
+        self.track_stop = button("STOP (Q)", "danger")
         self.track_stop.clicked.connect(lambda: self._stop_track("STOP"))
-        self.track_abort = button("ABORT (.)")
+        self.track_abort = button("ABORT (.)", "danger")
         self.track_abort.clicked.connect(lambda: self._stop_track("ABORT"))
         for control in (self.track_stop, self.track_abort):
             control.setMinimumSize(112, 40)

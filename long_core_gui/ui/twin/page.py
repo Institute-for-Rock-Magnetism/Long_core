@@ -290,13 +290,13 @@ class InstrumentTwinPage(QWidget):
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(2)
-        self._track_speed = self._add_kv(grid, 0, "Speed")
-        self._track_rem = self._add_kv(grid, 1, "Remaining")
+        self._track_speed = self._add_kv(grid, 0, "Speed", mono=True)
+        self._track_rem = self._add_kv(grid, 1, "Remaining", mono=True)
         self._track_near = self._add_kv(grid, 2, "Nearest")
         layout.addLayout(grid)
 
         layout.addStretch(1)
-        self._track_steps = QLabel("VP — · VG — · — st/s")
+        self._track_steps = QLabel("VP — st · VG — st · — st/s")
         self._track_steps.setObjectName("twinSecondary")
         self._track_steps.setWordWrap(True)
         layout.addWidget(self._track_steps)
@@ -332,7 +332,7 @@ class InstrumentTwinPage(QWidget):
         return card
 
     def _build_squid_card(self) -> QFrame:
-        card, layout, head = self._make_card("SQUID", "teal")
+        card, layout, head = self._make_card("SQUID · a.u.", "teal")
         self._squid_status_pill = _make_pill("—", "neutral")
         head.addWidget(self._squid_status_pill)
 
@@ -380,19 +380,19 @@ class InstrumentTwinPage(QWidget):
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(3)
-        self._queue_action = self._add_kv(grid, 0, "Action")
+        self._queue_action = self._add_kv(grid, 0, "Action", mono=True)
         self._queue_prog = self._add_kv(grid, 1, "State")
-        self._queue_daq = self._add_kv(grid, 2, "DAQ")
+        self._queue_daq = self._add_kv(grid, 2, "DAQ", mono=True)
         layout.addLayout(grid)
         layout.addStretch(1)
         return card
 
     @staticmethod
-    def _add_kv(grid: QGridLayout, row: int, key: str) -> QLabel:
+    def _add_kv(grid: QGridLayout, row: int, key: str, *, mono: bool = False) -> QLabel:
         k_lbl = QLabel(key)
         k_lbl.setObjectName("twinKey")
         v_lbl = QLabel("—")
-        v_lbl.setObjectName("twinVal")
+        v_lbl.setObjectName("twinMono" if mono else "twinVal")
         v_lbl.setWordWrap(True)
         grid.addWidget(k_lbl, row, 0, Qt.AlignmentFlag.AlignTop)
         grid.addWidget(v_lbl, row, 1, Qt.AlignmentFlag.AlignTop)
