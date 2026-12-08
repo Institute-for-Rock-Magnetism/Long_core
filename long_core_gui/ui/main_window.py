@@ -1,4 +1,4 @@
-"""Main application shell and orchestration."""
+﻿"""Main application shell and orchestration."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from ..services.twin_feed import InstrumentStateStore
 from .data_page import DataPage
 from .widgets import GlassCanvas, HeaderUpdateButton
 from .commissioning import CommissioningPage
+from .motor_test import MotorTestPage
 from .pages import InstrumentsPage, LogsPage, OverviewPage, PlotsPage, QueuePage, RunPage
 from .twin import InstrumentTwinPage
 
@@ -72,7 +73,8 @@ class MainWindow(QMainWindow):
         self.pages = {
             "Overview": OverviewPage(self), "Queue": QueuePage(self), "Run": RunPage(self),
             "Twin": InstrumentTwinPage(self), "Plots": PlotsPage(self), "Run data": DataPage(self),
-            "Instruments": InstrumentsPage(self), "Commissioning": CommissioningPage(self), "Logs": LogsPage(self),
+            "Instruments": InstrumentsPage(self), "Commissioning": CommissioningPage(self), "Motor test": MotorTestPage(self),
+            "Logs": LogsPage(self),
         }
         self.nav_buttons: dict[str, QPushButton] = {}
         workspace_label = QLabel("WORKSPACE"); workspace_label.setObjectName("navSection")
@@ -85,7 +87,7 @@ class MainWindow(QMainWindow):
         nav.addSpacing(12)
         system_label = QLabel("SYSTEM"); system_label.setObjectName("navSection")
         nav.addWidget(system_label)
-        for name in ("Instruments", "Commissioning", "Logs"):
+        for name in ("Instruments", "Commissioning", "Motor test", "Logs"):
             page = self.pages[name]
             control = QPushButton(name); control.setCheckable(True); control.setProperty("kind", "nav")
             control.clicked.connect(lambda checked=False, target=name: self.show_page(target))
@@ -111,7 +113,7 @@ class MainWindow(QMainWindow):
         location.addWidget(app_label); location.addWidget(self.page_location)
         top_layout.addLayout(location); top_layout.addStretch()
         self._top_layout, self.updater, self.update_button = top_layout, None, None
-        self.mode_badge = QLabel("SIMULATION · PROBES ENABLED" if self.config.hardware_enabled else "SIMULATION MODE")
+        self.mode_badge = QLabel("SIMULATION Â· PROBES ENABLED" if self.config.hardware_enabled else "SIMULATION MODE")
         self.mode_badge.setObjectName("modeBadgeLive" if self.config.hardware_enabled else "modeBadge")
         top_layout.addWidget(self.mode_badge)
         body = QFrame(); body.setObjectName("contentBody")
@@ -147,6 +149,8 @@ class MainWindow(QMainWindow):
     def show_page(self, name: str) -> None:
         if name != "Commissioning" and self.pages["Commissioning"].track_busy:
             name = "Commissioning"
+        elif name != "Motor test" and self.pages["Motor test"].busy:
+            name = "Motor test"
         self.stack.setCurrentWidget(self.pages[name])
         self.page_location.setText(name)
         for page_name, control in self.nav_buttons.items(): control.setChecked(page_name == name)
@@ -273,6 +277,11 @@ class MainWindow(QMainWindow):
             self.show_page("Commissioning")
             event.ignore()
             return
+        motor_test = self.pages["Motor test"]
+        if motor_test.busy:
+            self.show_page("Motor test")
+            event.ignore()
+            return
         if commissioning.busy:
             QMessageBox.information(self, "Probe in progress", "Wait for the serial probe to finish before closing.")
             event.ignore(); return
@@ -285,4 +294,5 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         commissioning.close_track()
+        motor_test.disconnect_motor()
         self._persist(); event.accept()

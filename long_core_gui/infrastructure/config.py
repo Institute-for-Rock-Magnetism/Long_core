@@ -51,6 +51,36 @@ class TrackCommissioningLimits:
                 raise ConfigValidationError(f"{name} must be a multiple of 10")
 
 
+@dataclass(frozen=True, slots=True)
+class MotorTestLimits:
+    """Bounds for the operator-run Motor test page.
+
+    These reach the LabVIEW manual values: Track Utilities.vi moves at
+    velocity 6000, Set ADV.vi defaults to 12000, Find Home Switch.vi uses
+    A10/D10 (reconstructions/SAMPLE_HANDLER_REVERSE_ENGINEERING.md). The
+    defaults stay below the controller maximum; raise them in the config file.
+    """
+
+    min_relative_steps: int = 10
+    max_relative_steps: int = 170_000
+    min_accel_decel: int = 10
+    max_speed: int = 6000
+
+    def __post_init__(self) -> None:
+        bounds = {
+            "min_relative_steps": (10, 1000),
+            "max_relative_steps": (self.min_relative_steps, 16_777_210),
+            "min_accel_decel": (0, 127),
+            "max_speed": (50, 12000),
+        }
+        for name, (low, high) in bounds.items():
+            value = getattr(self, name)
+            if type(value) is not int or not low <= value <= high:
+                raise ConfigValidationError(f"{name} must be an integer between {low} and {high}")
+            if name.endswith("_steps") and value % 10:
+                raise ConfigValidationError(f"{name} must be a multiple of 10")
+
+
 def _default_profiles() -> dict[Subsystem, "SerialProfile"]:
     profiles = {subsystem: SerialProfile() for subsystem in Subsystem}
     # Live read-only probe capture in AGENTS.md, 2026-12-08.
@@ -253,6 +283,7 @@ class ApplicationConfig:
     track_commissioning: TrackCommissioningLimits = field(default_factory=TrackCommissioningLimits)
     simulation_speed: float = 10.0
     track_geometry: TrackGeometry = field(default_factory=TrackGeometry)
+    motor_test: MotorTestLimits = field(default_factory=MotorTestLimits)
 
     def __post_init__(self) -> None:
         if self.version != APPLICATION_CONFIG_VERSION:
@@ -286,6 +317,8 @@ class ApplicationConfig:
             raise ConfigValidationError("simulation_speed must be finite and positive")
         if not isinstance(self.track_geometry, TrackGeometry):
             raise ConfigValidationError("track_geometry must be a TrackGeometry")
+        if not isinstance(self.motor_test, MotorTestLimits):
+            raise ConfigValidationError("motor_test must be MotorTestLimits")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -305,6 +338,9 @@ class ApplicationConfig:
             },
             "simulation_speed": self.simulation_speed,
             "track_geometry": self.track_geometry.to_dict(),
+            "motor_test": {
+                name: getattr(self.motor_test, name) for name in MotorTestLimits.__dataclass_fields__
+            },
         }
 
     @classmethod
@@ -321,6 +357,8 @@ class ApplicationConfig:
         try:
             if "track_commissioning" in values:
                 values["track_commissioning"] = TrackCommissioningLimits(**values["track_commissioning"])
+            if "motor_test" in values:
+                values["motor_test"] = MotorTestLimits(**values["motor_test"])
             if "track_geometry" in values:
                 try:
                     values["track_geometry"] = TrackGeometry.from_dict(values["track_geometry"])

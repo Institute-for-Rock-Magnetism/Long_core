@@ -29,7 +29,7 @@ Numeric setters use plain decimal, without zero padding.
 | `Q`, `.` | Ramped stop and immediate abort, respectively. |
 | `VP`, `VG`, `VN` | Position, remaining steps and programmed relative distance. `VG` reads remaining steps. Bare `G` starts motion. |
 | `VI`, `VO`, `VA`, `VD`, `VB`, `VM` | Read inputs, outputs, acceleration, deceleration, base and maximum speed. |
-| `@`, `Z<n>`, `CX`, `W` | Address select, destructive counter write, crystal setting and wait. The commissioning panel does not use these. |
+| `@`, `Z<n>`, `CX`, `W` | Address select, destructive counter write, crystal setting and wait. Only the Motor test page's Advanced tab sends these, each after operator confirmation. |
 
 The LabVIEW enum also lists pin configuration forms. Only the `VI` and
 `VO` reads are verified. The unit answers without address selection.

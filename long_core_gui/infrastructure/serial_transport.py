@@ -18,15 +18,25 @@ from .protocols import ProtocolValidationError, SMC25_VERIFY_CODES, SampleHandle
 # reconstructions/sample_handler/SMC25_PROBE_2026-12-08.md
 TRACK_READ_ONLY_COMMANDS = frozenset({"?", "%", *(f"V{code}" for code in SMC25_VERIFY_CODES)})
 TRACK_STOP_COMMANDS = frozenset({"Q", "."})
-# Commissioning uses the staged relative move and H1 sequences in
-# reconstructions/SAMPLE_HANDLER_REVERSE_ENGINEERING.md.
-_TRACK_MOTION_COMMANDS = frozenset({"+", "-", "G", "H1"})
+# Every non-read frame still needs an operator MotionAuthorization for its
+# exact bytes. The set mirrors the 2G Sample Handler Driver.vi command enum
+# (reconstructions/sample_handler/2G_Sample_Handler_Driver, diagram pages
+# 2-43) and the SMC25 dictionary in
+# reconstructions/SAMPLE_HANDLER_REVERSE_ENGINEERING.md: direction, Go, Go &
+# Wait (GF), Home (H0/H1), Slew (S), Crystal (CX) and Wait (W).
+_TRACK_MOTION_COMMANDS = frozenset({"+", "-", "G", "GF", "H0", "H1", "S", "CX", "W"})
 _TRACK_PARAMETER_BUILDERS = {
     "A": SampleHandlerCommands.acceleration,
     "B": SampleHandlerCommands.base_rate,
     "D": SampleHandlerCommands.deceleration,
     "M": SampleHandlerCommands.maximum_speed,
     "N": SampleHandlerCommands.relative_move,
+    # Track Utilities.vi "Absolute move - P" and the Driver.vi setters.
+    "P": SampleHandlerCommands.absolute_move,
+    "J": SampleHandlerCommands.slow_jog_speed,
+    "CH": SampleHandlerCommands.hold_time,
+    "Z": SampleHandlerCommands.set_position_register,
+    "@": SampleHandlerCommands.select_axis,
 }
 
 
@@ -37,7 +47,8 @@ def hardware_access_enabled() -> bool:
 def _supported_track_write(command: str) -> bool:
     if command in _TRACK_MOTION_COMMANDS:
         return True
-    prefix, digits = command[0], command[1:]
+    prefix = "CH" if command.startswith("CH") else command[0]
+    digits = command[len(prefix):]
     builder = _TRACK_PARAMETER_BUILDERS.get(prefix)
     if builder is None or not digits.isascii() or not digits.isdecimal() or len(digits) > 8:
         return False

@@ -219,8 +219,8 @@ def test_track_guard_exact_frames_only():
     for command in ("+", "-", "G", "GF", "H0", "H1", "N100", "P100", "M12000", "B100", "S", "V", "ZSSA"):
         with pytest.raises(TrackCommandDenied):
             transport.write(command)
-    authorization = authorize(transport, "G", "ZSSA", "ALC", "M12001", "Z0", "CX")
-    for command in ("H1", "ZSSA", "ALC", "M12001", "Z0", "CX"):
+    authorization = authorize(transport, "G", "ZSSA", "ALC", "M12001", "Z-1", "CH128", "@100", "P16777216")
+    for command in ("H1", "ZSSA", "ALC", "M12001", "Z-1", "CH128", "@100", "P16777216"):
         with pytest.raises(TrackCommandDenied):
             transport.write(command, authorization=authorization)
     transport.write("G", authorization=authorization)
@@ -233,14 +233,20 @@ def test_track_guard_exact_frames_only():
         ProbeSession(Subsystem.TRACK, transport).run_custom(".")
 
 
-def test_unused_track_writes_are_denied_even_if_authorized():
+def test_labview_driver_writes_need_exact_authorization():
+    # Driver.vi command enum: the Motor test page reaches these, never unauthorized.
     _, transport = controller()
-    commands = ("S", "GF", "H0", "P100", "J50", "CH10")
-    authorization = authorize(transport, *commands)
+    commands = ("S", "GF", "H0", "P100", "J50", "CH10", "Z0", "@0", "CX", "W")
     for command in commands:
         with pytest.raises(TrackCommandDenied):
-            transport.write(command, authorization=authorization)
+            transport.write(command)
     assert transport.writes == ()
+    authorization = authorize(transport, *commands)
+    for command in commands:
+        transport.write(command, authorization=authorization)
+        transport.write(".")
+        authorization = authorize(transport, *commands)
+    assert transport.writes[::2] == tuple(command.encode() + b"\r" for command in commands)
 
 
 def test_authorization_bound_to_transport_session_and_time(monkeypatch):
