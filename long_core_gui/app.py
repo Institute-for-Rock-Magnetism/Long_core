@@ -17,6 +17,7 @@ from PySide6.QtCore import QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from long_core_gui import __version__
 from long_core_gui.infrastructure import (
     ApplicationConfig,
     ConfigCorruptionError,
@@ -25,6 +26,7 @@ from long_core_gui.infrastructure import (
     setup_structured_logging,
 )
 from long_core_gui.services.storage import WorkspaceRepository
+from long_core_gui.services.updates import InstrumentUpdater, long_core_busy_reason, update_config
 from long_core_gui.ui.main_window import MainWindow
 from long_core_gui.ui.theme import APP_STYLE
 
@@ -43,7 +45,7 @@ def create_application(argv: list[str] | None = None) -> tuple[QApplication, Mai
     app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName("Long Core Control")
     app.setOrganizationName("Institute for Rock Magnetism")
-    app.setApplicationVersion("0.3.0")
+    app.setApplicationVersion(__version__)
     app.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeMenuBar, False)
     app.setFont(QFont("Segoe UI", 10))
     app.setStyleSheet(APP_STYLE)
@@ -70,6 +72,9 @@ def create_application(argv: list[str] | None = None) -> tuple[QApplication, Mai
     )
     repository = WorkspaceRepository(home / config.data_directory)
     window = MainWindow(config=config, repository=repository, logger=logger)
+    window.updater = InstrumentUpdater(
+        update_config(), __version__, window, busy_reason=lambda: long_core_busy_reason(window)
+    )
     window.config_path = config_path
     if startup_warning:
         QMessageBox.warning(
@@ -92,6 +97,8 @@ def main() -> int:
     window.show()
     if "--smoke-test" in sys.argv:
         QTimer.singleShot(500, app.quit)
+    else:
+        window.updater.start()
     return app.exec()
 
 
