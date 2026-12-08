@@ -4,6 +4,9 @@ from PySide6.QtCore import Qt, QPointF
 from PySide6.QtGui import QColor, QPainter, QRadialGradient
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout, QWidget, QGraphicsDropShadowEffect
 
+from ..labupdate.qt import CheckUpdatesButton
+from .theme import update_control_palette
+
 
 def page_title(title: str, subtitle: str) -> tuple[QLabel, QLabel]:
     heading = QLabel(title)
@@ -62,3 +65,43 @@ def glass_shadow(widget: QWidget) -> None:
     shadow.setOffset(0, 5)
     shadow.setColor(QColor(16, 42, 54, 24))
     widget.setGraphicsEffect(shadow)
+
+
+class HeaderUpdateButton(CheckUpdatesButton):
+    """Themed header update button with an opaque popover and version tooltip."""
+
+    def __init__(self, updater, parent: QWidget | None = None) -> None:
+        self._detached = False
+        super().__init__(updater, parent=parent)
+        self.setFixedSize(28, 28)
+        self.popover.setObjectName("UpdatePopover")
+        palette = update_control_palette()
+        for root in (self, self.popover, self.whats_new_card):
+            root.setPalette(palette)
+            for child in root.findChildren(QWidget):
+                child.setPalette(palette)
+        if not self.isVisible():
+            self.removeEventFilter(self.popover)
+
+    def _changed(self, state) -> None:
+        super()._changed(state)
+        self.setToolTip(f"Check for updates (v{self.updater.version.removeprefix('v')})")
+
+    def showEvent(self, event) -> None:
+        if not self._detached:
+            self.installEventFilter(self.popover)
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self.removeEventFilter(self.popover)
+
+    def detach(self) -> None:
+        self._detached = True
+        window = self.window()
+        self.popover.hide()
+        self.whats_new_card.hide()
+        self.hide()
+        self.removeEventFilter(self.popover)
+        if window is not None:
+            window.removeEventFilter(self.popover)

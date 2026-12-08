@@ -17,7 +17,7 @@ from ..domain import Action, ActionBuilder, HomingPolicy, QueuePlan, QueueStep
 from ..infrastructure import ApplicationConfig
 from ..services import RunEngine, WorkspaceRepository
 from .data_page import DataPage
-from .widgets import GlassCanvas
+from .widgets import GlassCanvas, HeaderUpdateButton
 from .commissioning import CommissioningPage
 from .pages import InstrumentsPage, LogsPage, OverviewPage, PlotsPage, QueuePage, RunPage
 
@@ -106,6 +106,7 @@ class MainWindow(QMainWindow):
         self.page_location = QLabel("Control center"); self.page_location.setObjectName("topLocation")
         location.addWidget(app_label); location.addWidget(self.page_location)
         top_layout.addLayout(location); top_layout.addStretch()
+        self._top_layout, self.updater, self.update_button = top_layout, None, None
         self.mode_badge = QLabel("SIMULATION · PROBES ENABLED" if self.config.hardware_enabled else "SIMULATION MODE")
         self.mode_badge.setObjectName("modeBadgeLive" if self.config.hardware_enabled else "modeBadge")
         top_layout.addWidget(self.mode_badge)
@@ -128,6 +129,16 @@ class MainWindow(QMainWindow):
                 self.repository.save_run(record, record.get("results", []))
                 self.log_event(f"Recovered interrupted run {record['run_id'][:8]}")
         self.refresh_all()
+
+    def attach_updater(self, updater) -> None:
+        if self.update_button is not None:
+            self.update_button.detach()
+            self._top_layout.removeWidget(self.update_button)
+            self.update_button.setParent(None)
+            self.update_button.deleteLater()
+        self.updater = updater
+        self.update_button = HeaderUpdateButton(updater, self._top_layout.parentWidget())
+        self._top_layout.insertWidget(1, self.update_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def show_page(self, name: str) -> None:
         if name != "Commissioning" and self.pages["Commissioning"].track_busy:

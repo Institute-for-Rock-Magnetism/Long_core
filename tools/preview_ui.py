@@ -13,10 +13,13 @@ import time
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from PySide6.QtCore import QSettings
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QApplication
+from long_core_gui import __version__
 from long_core_gui.infrastructure import ApplicationConfig
 from long_core_gui.services import WorkspaceRepository
+from long_core_gui.services.updates import InstrumentUpdater, update_config
 from long_core_gui.ui.main_window import MainWindow
 from long_core_gui.ui.theme import APP_STYLE
 from long_core_gui.domain import MeasurementMode
@@ -35,6 +38,12 @@ def main():
     app.setStyleSheet(APP_STYLE)
     with tempfile.TemporaryDirectory() as directory:
         window = MainWindow(ApplicationConfig(), WorkspaceRepository(directory), logging.getLogger("preview"))
+        settings = QSettings(str(Path(directory) / "updates.ini"), QSettings.Format.IniFormat)
+        updater = InstrumentUpdater(
+            update_config(), __version__, window,
+            busy_reason=lambda: None, preview="available", settings=settings,
+        )
+        window.attach_updater(updater)
         window.show()
         queue = window.pages["Queue"]
         for sample in ("UC-001", "UC-002", "UC-003"):
@@ -58,6 +67,7 @@ def main():
                 target = args.output/f"{name.lower().replace(' ', '-')}-{size[0]}.png"
                 if not window.grab().save(str(target)):
                     raise RuntimeError(f"could not save {target}")
+        updater.shutdown()
         window.close()
     print(f"Saved previews to {args.output.resolve()}")
 

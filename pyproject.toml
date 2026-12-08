@@ -30,3 +30,4 @@ testpaths = ["tests"]
 
 [tool.setuptools.package-data]
 long_core_gui = ["ui/assets/*.png", "ui/assets/*.icns", "ui/assets/*.ico"]
+"long_core_gui.labupdate" = ["API.md", "SOURCE.md", "VENDORED"]

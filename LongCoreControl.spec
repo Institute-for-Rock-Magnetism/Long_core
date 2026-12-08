@@ -16,8 +16,10 @@ a = Analysis(
             str(ROOT / "long_core_gui" / "ui" / "assets"),
             "long_core_gui/ui/assets",
         ),
+        *[(str(ROOT / "long_core_gui" / "labupdate" / name), "long_core_gui/labupdate")
+          for name in ("API.md", "SOURCE.md", "VENDORED")],
     ],
-    hiddenimports=[],
+    hiddenimports=["long_core_gui.labupdate.release", "long_core_gui.labupdate.selftest"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

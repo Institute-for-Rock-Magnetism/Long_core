@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtGui import QColor, QPalette
+
 _ASSETS = (Path(__file__).resolve().parent / "assets").as_posix()
 
 APP_STYLE = r"""
@@ -198,6 +200,25 @@ QToolTip {
     padding: 6px 10px; font-size: 12px;
 }
 
+/* ---------- updates ---------- */
+QToolButton#CheckUpdatesButton {
+    background: rgba(255, 254, 250, 220); border: 1px solid #d3d0c8;
+    border-radius: 14px; padding: 0;
+}
+QToolButton#CheckUpdatesButton:hover { background: #faf9f6; border-color: #bfbbb1; }
+QToolButton#CheckUpdatesButton:pressed { background: #eceae3; }
+QToolButton#CheckUpdatesButton:focus { border: 2px solid #8fb5b3; }
+UpdatePopover, QFrame#UpdatePopover, QFrame#WhatsNewCard {
+    background: #FCFAF5; color: #17313B; border: 1px solid #d3d0c8;
+}
+QCheckBox { spacing: 8px; }
+QCheckBox::indicator {
+    width: 15px; height: 15px; border: 1px solid #b9b5ab; border-radius: 4px;
+    background: #ffffff;
+}
+QCheckBox::indicator:hover { border-color: #2d6970; }
+QCheckBox::indicator:checked { background: #C76532; border: 2px solid #f4d8c8; }
+
 /* ---------- misc ---------- */
 QMessageBox { background: #f5f4f1; }
 QMessageBox QLabel { color: #17313B; background: transparent; }
@@ -206,3 +227,29 @@ QListWidget, QListView { background: rgba(255, 254, 250, 230); border: 1px solid
 """
 
 APP_STYLE = APP_STYLE.replace("__ASSETS_DIR__", _ASSETS)
+
+
+def update_control_palette() -> QPalette:
+    """Opaque light-surface palette for the vendored update button and popover."""
+    palette = QPalette()
+    surface = QColor("#FCFAF5")
+    ink = QColor("#17313B")
+    hover = QColor("#EFECE4")
+    border = QColor("#B9B5AB")
+    accent = QColor("#C76532")
+    teal = QColor("#2D6970")
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
+        palette.setColor(group, QPalette.ColorRole.Window, surface)
+        palette.setColor(group, QPalette.ColorRole.WindowText, ink)
+        palette.setColor(group, QPalette.ColorRole.Base, QColor("#FFFFFF"))
+        palette.setColor(group, QPalette.ColorRole.Text, ink)
+        palette.setColor(group, QPalette.ColorRole.Button, surface)
+        palette.setColor(group, QPalette.ColorRole.ButtonText, ink)
+        palette.setColor(group, QPalette.ColorRole.Midlight, hover)
+        palette.setColor(group, QPalette.ColorRole.Mid, border)
+        palette.setColor(group, QPalette.ColorRole.Highlight, accent)
+        palette.setColor(group, QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+        palette.setColor(group, QPalette.ColorRole.Link, teal)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#79817F"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor("#79817F"))
+    return palette
