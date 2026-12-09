@@ -194,3 +194,53 @@ def test_odbc_without_pyodbc_explains_how_to_install(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", no_pyodbc)
     with pytest.raises(IrmDatabaseError, match="pip install pyodbc"):
         open_odbc(IrmDatabaseSettings(), "pw")
+
+
+def test_login_without_access_to_the_database_says_which_it_can_open(monkeypatch):
+    import sys
+    import types
+
+    from long_core_gui.infrastructure.irm_database import IrmDatabaseError, open_odbc
+    from long_core_gui.ui.database_session import sign_in_problem
+
+    attempts = []
+
+    class Cursor:
+        def execute(self, sql):
+            assert sql == "SHOW DATABASES"  # read-only
+
+        def fetchall(self):
+            return [("information_schema",), ("irm_production",), ("performance_schema",)]
+
+    class Connection:
+        def cursor(self):
+            return Cursor()
+
+        def close(self):
+            attempts.append("closed")
+
+    def connect(text, timeout, autocommit):
+        attempts.append(text)
+        if not text.endswith("DATABASE="):
+            raise RuntimeError(
+                "('HY000', \"[MySQL][ODBC 26.10(w) Driver]Access denied for user 'Yiming_Z'@'%' "
+                "to database 'irm_dbview' (1044) (SQLDriverConnect)\")"
+            )
+        return Connection()
+
+    fake = types.ModuleType("pyodbc")
+    fake.connect = connect
+    monkeypatch.setitem(sys.modules, "pyodbc", fake)
+
+    with pytest.raises(IrmDatabaseError) as raised:
+        open_odbc(IrmDatabaseSettings(user="Yiming_Z"), "pa;ss}word")
+    message = str(raised.value)
+    assert "Databases this login can open: irm_production." in message
+    assert "pa;ss}word" not in message
+    assert attempts[1].endswith(";DATABASE=") and attempts[-1] == "closed"
+    plain = sign_in_problem(message)
+    assert plain == (
+        "your user name and password were accepted, but this login cannot open 'irm_dbview'. "
+        "It can open: irm_production. To use one, add ;DATABASE=<name> to the connection"
+        " in Database > Connection settings."
+    )

@@ -106,7 +106,10 @@ python tools/preview_ui.py --output .shots
 ```
 
 Windows output: `dist/Long Core Control/Long Core Control.exe` (distribute the
-whole folder). macOS output: `dist/Long Core Control.app`. The spec selects the
+whole folder). On the instrument PC, install or reinstall it after every update
+with `powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_windows.ps1`:
+it copies the build to `%LOCALAPPDATA%\Programs\Long Core Control` and refreshes
+the Start menu and desktop shortcuts (a taskbar pin keeps working). macOS output: `dist/Long Core Control.app`. The spec selects the
 appropriate native icon; installed wheels include the UI assets. Windows builds
 exclude unrelated ICU DLLs found on PATH so Qt uses its compatible OS library.
 

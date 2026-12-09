@@ -8,6 +8,7 @@ in sync without duplicating connections or blocking the GUI thread.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
@@ -222,6 +223,15 @@ def format_specimen_tooltip(specimen: Specimen, extra_warning: str = "") -> str:
 def sign_in_problem(error: str) -> str:
     """Say in plain words why signing in failed; the raw driver text goes to the log."""
     text = error.casefold()
+    if "(1044)" in text:
+        database = re.search(r"to database '([^']+)'", error)
+        usable = re.search(r"Databases this login can open: (.*?)\.?$", error)
+        name = f"'{database.group(1)}'" if database else "the database set for this computer"
+        hint = (
+            f" It can open: {usable.group(1)}. To use one, add ;DATABASE=<name> to the connection"
+            " in Database > Connection settings."
+        ) if usable else ""
+        return f"your user name and password were accepted, but this login cannot open {name}.{hint}"
     if "access denied" in text or "28000" in text or "authentication" in text:
         return "the user name or password was not accepted."
     if "data source name not found" in text or "im002" in text or "pyodbc" in text and "not installed" in text:

@@ -84,9 +84,12 @@ class PageHeader(QWidget):
         text = QVBoxLayout()
         text.setSpacing(1)
         self.title, self.subtitle = page_title(title, subtitle)
-        self.subtitle.setVisible(bool(subtitle))
         text.addWidget(self.title)
         text.addWidget(self.subtitle)
+        # Only hide here: showing a widget before it has a parent opens it as its
+        # own window, which flashed on screen at start-up.
+        if not subtitle:
+            self.subtitle.hide()
         row.addLayout(text, 1)
         self.actions = QHBoxLayout()
         self.actions.setSpacing(8)
