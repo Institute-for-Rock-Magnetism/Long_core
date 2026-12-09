@@ -81,6 +81,44 @@ class MotorTestLimits:
                 raise ConfigValidationError(f"{name} must be a multiple of 10")
 
 
+@dataclass(frozen=True, slots=True)
+class IrmDatabaseSettings:
+    """Connection to the IRM specimen database (LabVIEW ``IRM Database`` VIs).
+
+    ``get_usernames.vi`` and ``get_specimens.vi`` open the connection with
+    ``DB Tools Open Connec (String)`` using the constants ``irmdb`` (ODBC data
+    source), ``user`` (login); see reconstructions/IRM_DATABASE_REVERSE_ENGINEERING.md.
+    The password is never stored here: it is typed at connect time or read from
+    the ``LONG_CORE_IRMDB_PASSWORD`` environment variable.
+
+    The results table follows ``rem_prop_table.vi``, whose VI is not in the
+    recovered source; its name is unverified, so writing stays off until an
+    operator enables it.
+    """
+
+    connection_string: str = "DSN=irmdb"
+    user: str = "user"
+    results_table: str = "rem_prop"
+    writes_enabled: bool = False
+    instrument_code: str = "2G long core"
+    ask_after_run: bool = True
+
+    def __post_init__(self) -> None:
+        for name in ("connection_string", "results_table", "instrument_code"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ConfigValidationError(f"irm_database.{name} must be non-empty text")
+        if not isinstance(self.user, str):
+            raise ConfigValidationError("irm_database.user must be text")
+        if not self.results_table.replace("_", "").isalnum():
+            raise ConfigValidationError("irm_database.results_table may hold only letters, digits and _")
+        for name in ("writes_enabled", "ask_after_run"):
+            if not isinstance(getattr(self, name), bool):
+                raise ConfigValidationError(f"irm_database.{name} must be boolean")
+        if "pwd=" in self.connection_string.lower() or "password=" in self.connection_string.lower():
+            raise ConfigValidationError("irm_database.connection_string must not contain a password")
+
+
 def _default_profiles() -> dict[Subsystem, "SerialProfile"]:
     profiles = {subsystem: SerialProfile() for subsystem in Subsystem}
     # Live read-only probe capture in AGENTS.md, 2026-12-08.
@@ -284,6 +322,7 @@ class ApplicationConfig:
     simulation_speed: float = 10.0
     track_geometry: TrackGeometry = field(default_factory=TrackGeometry)
     motor_test: MotorTestLimits = field(default_factory=MotorTestLimits)
+    irm_database: IrmDatabaseSettings = field(default_factory=IrmDatabaseSettings)
 
     def __post_init__(self) -> None:
         if self.version != APPLICATION_CONFIG_VERSION:
@@ -319,13 +358,17 @@ class ApplicationConfig:
             raise ConfigValidationError("track_geometry must be a TrackGeometry")
         if not isinstance(self.motor_test, MotorTestLimits):
             raise ConfigValidationError("motor_test must be MotorTestLimits")
+        if not isinstance(self.irm_database, IrmDatabaseSettings):
+            raise ConfigValidationError("irm_database must be IrmDatabaseSettings")
 
     def to_dict(self) -> dict[str, Any]:
         values = self._to_dict()
-        # Builds before the Motor test page reject unknown keys; keep their
-        # shared config readable unless the operator changed these limits.
+        # Earlier builds reject unknown keys; keep their shared config readable
+        # unless the operator changed these sections.
         if self.motor_test == MotorTestLimits():
             del values["motor_test"]
+        if self.irm_database == IrmDatabaseSettings():
+            del values["irm_database"]
         return values
 
     def _to_dict(self) -> dict[str, Any]:
@@ -349,6 +392,9 @@ class ApplicationConfig:
             "motor_test": {
                 name: getattr(self.motor_test, name) for name in MotorTestLimits.__dataclass_fields__
             },
+            "irm_database": {
+                name: getattr(self.irm_database, name) for name in IrmDatabaseSettings.__dataclass_fields__
+            },
         }
 
     @classmethod
@@ -367,6 +413,8 @@ class ApplicationConfig:
                 values["track_commissioning"] = TrackCommissioningLimits(**values["track_commissioning"])
             if "motor_test" in values:
                 values["motor_test"] = MotorTestLimits(**values["motor_test"])
+            if "irm_database" in values:
+                values["irm_database"] = IrmDatabaseSettings(**values["irm_database"])
             if "track_geometry" in values:
                 try:
                     values["track_geometry"] = TrackGeometry.from_dict(values["track_geometry"])

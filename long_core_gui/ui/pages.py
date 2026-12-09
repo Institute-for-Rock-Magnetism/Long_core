@@ -371,37 +371,56 @@ class QueuePage(QWidget):
         if self.window.engine.active:
             return
         try:
-            measurement = MeasurementType(self.measurement.currentText())
-            treatment = TreatmentType(self.treatment.currentText())
-            mode = None if measurement is MeasurementType.NONE else MeasurementMode(self.mode.currentText())
-            continuous = ContinuousMeasurementParameters() if mode is MeasurementMode.CONTINUOUS else None
-            discrete = None
-            if mode is MeasurementMode.DISCRETE:
-                positions = tuple(float(value.strip()) for value in self.positions.text().split(",") if value.strip())
-                discrete = DiscreteMeasurementParameters(positions_mm=positions)
-            treatment_value = None
-            pause_seconds = None
-            if treatment is TreatmentType.PAUSE:
-                pause_seconds = max(0.1, self.value.value())
-            elif treatment is not TreatmentType.NONE:
-                treatment_value = self.value.value()
-            step = QueueStep(
-                sample=SampleMetadata(sample_id=self.sample_id.text().strip()),
-                measurement_type=measurement,
-                treatment_type=treatment,
-                treatment_order=TreatmentOrder(self.order.currentText()),
-                measurement_mode=mode,
-                treatment_value=treatment_value,
-                pause_seconds=pause_seconds,
-                continuous=continuous,
-                discrete=discrete,
-            )
+            step = self.step_for_sample(SampleMetadata(sample_id=self.sample_id.text().strip()))
         except (DomainValidationError, ValueError) as exc:
             QMessageBox.warning(self, "Invalid queue step", str(exc))
             return
         self.window.queue_steps.append(step)
         self.sample_id.clear()
         self.window.changed(f"Added {step.sample.sample_id} to the queue")
+
+    def step_for_sample(self, sample: SampleMetadata) -> QueueStep:
+        """A queue step for ``sample`` with the settings in the Add a step form.
+
+        Raises DomainValidationError or ValueError when the form is invalid.
+        """
+        measurement = MeasurementType(self.measurement.currentText())
+        treatment = TreatmentType(self.treatment.currentText())
+        mode = None if measurement is MeasurementType.NONE else MeasurementMode(self.mode.currentText())
+        continuous = ContinuousMeasurementParameters() if mode is MeasurementMode.CONTINUOUS else None
+        discrete = None
+        if mode is MeasurementMode.DISCRETE:
+            positions = tuple(float(value.strip()) for value in self.positions.text().split(",") if value.strip())
+            discrete = DiscreteMeasurementParameters(positions_mm=positions)
+        treatment_value = None
+        pause_seconds = None
+        if treatment is TreatmentType.PAUSE:
+            pause_seconds = max(0.1, self.value.value())
+        elif treatment is not TreatmentType.NONE:
+            treatment_value = self.value.value()
+        return QueueStep(
+            sample=sample,
+            measurement_type=measurement,
+            treatment_type=treatment,
+            treatment_order=TreatmentOrder(self.order.currentText()),
+            measurement_mode=mode,
+            treatment_value=treatment_value,
+            pause_seconds=pause_seconds,
+            continuous=continuous,
+            discrete=discrete,
+        )
+
+    def step_summary(self) -> str:
+        """The Add a step settings in words, for other pages that add samples."""
+        parts = [self.measurement.currentText()]
+        if self.measurement.currentText() != MeasurementType.NONE.value:
+            parts.append(self.mode.currentText().lower())
+            if self.mode.currentText() == MeasurementMode.DISCRETE.value:
+                parts.append(f"at {self.positions.text().strip() or 'no'} mm")
+        treatment = self.treatment.currentText()
+        if treatment != TreatmentType.NONE.value:
+            parts.append(f"{treatment} {self.value.value():g}{self.value.suffix()}".rstrip())
+        return ", ".join(parts)
 
     def remove_selected(self) -> None:
         if self.window.engine.active:

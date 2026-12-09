@@ -48,6 +48,14 @@ def _data(p: QPainterPath) -> None:
     p.moveTo(10, 10); p.lineTo(10, 19)
 
 
+def _database(p: QPainterPath) -> None:
+    p.addEllipse(QRectF(5, 3.5, 14, 4.5))
+    p.moveTo(5, 5.75); p.lineTo(5, 18.25)
+    p.moveTo(19, 5.75); p.lineTo(19, 18.25)
+    p.moveTo(5, 12); p.cubicTo(5, 15, 19, 15, 19, 12)
+    p.moveTo(5, 18.25); p.cubicTo(5, 21.25, 19, 21.25, 19, 18.25)
+
+
 def _instruments(p: QPainterPath) -> None:
     p.addRoundedRect(QRectF(3.5, 8, 17, 8), 2, 2)
     for x in (7.5, 11, 14.5):
@@ -78,7 +86,7 @@ def _logs(p: QPainterPath) -> None:
 
 _DRAWINGS = {
     "Overview": _home, "Queue": _queue, "Run": _run, "Twin": _twin, "Plots": _plots,
-    "Run data": _data, "Instruments": _instruments, "Commissioning": _commissioning,
+    "Run data": _data, "Database": _database, "Instruments": _instruments, "Commissioning": _commissioning,
     "Motor test": _motor, "Logs": _logs,
 }
 
