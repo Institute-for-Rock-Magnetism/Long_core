@@ -111,7 +111,7 @@ def test_derive_alarms_preserves_fault_message_and_unknown_squid_axes():
     alarms = {alarm.code: alarm for alarm in derive_alarms(state, 8)}
     assert set(alarms) == {
         "HARD_LIMIT", "REFRESH_REQUIRED", "STOP_FAILED", "NOT_HOMED", "TRACK_STALE",
-        "GEOMETRY_UNCALIBRATED", "INPUT_MAPPING_UNVERIFIED", "SQUID_LOOP_OPEN", "SQUID_FLUX_JUMPS",
+        "GEOMETRY_UNCALIBRATED", "HOLDERS_UNCALIBRATED", "INPUT_MAPPING_UNVERIFIED", "SQUID_LOOP_OPEN", "SQUID_FLUX_JUMPS",
         "RUN_FAILED", "TRACK_FAULT",
     }
     assert alarms["TRACK_FAULT"].message == "6507"

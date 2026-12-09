@@ -3,7 +3,7 @@
 from dataclasses import replace
 import logging
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from typing import Callable
 
 from ..domain.twin import (
@@ -12,6 +12,7 @@ from ..domain.twin import (
 )
 
 _LOG = logging.getLogger(__name__)
+_UNCHANGED = object()
 
 
 class InstrumentStateStore:
@@ -91,6 +92,8 @@ class InstrumentStateStore:
                 provenance, sample, None if reset else previous,
                 sample.message if sample.event == "fault" else "", source,
             )
+            if sample.event == "home" and sample.homed and not sample.moving:
+                state = replace(state, homed_at=time(), homed_provenance=provenance)
             return self._select_tracks(state)
         self._update(update)
 
@@ -117,6 +120,16 @@ class InstrumentStateStore:
             return replace(state, queue=replace(current, t=monotonic()))
         self._update(update)
 
+    def publish_tray(self, contents=_UNCHANGED, active_holder=_UNCHANGED) -> None:
+        """Publish the loaded holders ((holder, sample_id), ...) and/or the active holder."""
+        changes = {}
+        if contents is not _UNCHANGED:
+            changes["tray_contents"] = tuple((int(h), str(s)) for h, s in contents)
+        if active_holder is not _UNCHANGED:
+            changes["active_holder"] = active_holder
+        if changes:
+            self._update(lambda state: replace(state, **changes))
+
     def set_geometry(self, geometry: TrackGeometry) -> None:
         self._update(lambda state: replace(state, geometry=geometry))
 
@@ -128,6 +141,8 @@ class InstrumentStateStore:
                 self._track_sessions.clear()
                 return self._select_tracks(state)
             self._update(clear_tracks)
+        elif name == "TRAY":
+            self.publish_tray((), None)
         elif name in {"SQUID", "QUEUE", "COILS"}:
             field = name.lower()
             empty = {"SQUID": SquidState(), "QUEUE": QueueProgress(), "COILS": {}}[name]

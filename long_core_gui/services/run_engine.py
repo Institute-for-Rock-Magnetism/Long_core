@@ -16,15 +16,24 @@ from .simulated_instrument import SimulatedInstrument
 from .twin_feed import InstrumentStateStore
 
 
+def _line_start(action: Action) -> bool:
+    """A queue line starts at each Load, or at each holder of a tray run."""
+    if action.opcode is not ActionOpcode.MOVE:
+        return False
+    if action.move_target is MoveTarget.LOAD:
+        return "tray" not in action.parameters
+    return action.move_target is MoveTarget.MEASURE and "holder" in action.parameters and action.sample_id is not None
+
+
 def _queue_lines(actions: tuple[Action, ...]) -> tuple[tuple[int, ...], int]:
-    """ActionBuilder emits one Load per line, even for repeated sample IDs."""
-    total = sum(action.move_target is MoveTarget.LOAD for action in actions)
+    """ActionBuilder emits one Load per line (one holder move per line on a tray)."""
+    total = sum(_line_start(action) for action in actions)
     indices = []
     line = 0
     previous_sample = None
     for action in actions:
         if total:
-            if action.move_target is MoveTarget.LOAD:
+            if _line_start(action):
                 line += 1
             index = line + 1 if action.move_target is MoveTarget.HOME and action.sample_id is not None else line
             indices.append(min(total, index))
@@ -174,6 +183,8 @@ class _RunWorker(QObject):
                     instrument="SQUID" if action.opcode is ActionOpcode.SQUID_DAQ else "MS",
                     x=x, y=y, z=z, intensity=vector.intensity, inclination=vector.inclination_deg,
                     declination=vector.declination_deg, sequence=sequence, position_mm=position, reading=reading+1)
+        if action.parameters.get("holder") is not None:
+            record["holder"] = action.parameters["holder"]
         metadata = action.parameters.get("sample_metadata")
         if metadata and action.opcode is ActionOpcode.SQUID_DAQ:
             coordinates = calculate_coordinate_results(VectorMeasurementResult(x, y, z), SampleMetadata.from_dict(metadata))

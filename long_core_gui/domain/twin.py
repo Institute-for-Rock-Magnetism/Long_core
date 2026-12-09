@@ -68,11 +68,18 @@ class TrackGeometry:
     the home end, with the sample starting at the tray reference.
 
     Discrete holders follow LabVIEW Translation Data (Set Up Sample Handler
-    Discrete.vi): ``holder_offset_cm`` is Center Offset, from the top (home-end
-    edge) of the tray to the centre of holder 1; ``holder_spacing_cm`` is Center
-    Separation between holder centres; ``holder_count`` is Max # of Discrete
-    Samples. Default values are placeholders until the recovered LabVIEW values
-    are confirmed (reconstructions/sample_handler/DISCRETE_HOLDER_GEOMETRY.md).
+    Discrete.vi, panel caption "As measured from the tray reference point
+    (cm)"): ``holder_offset_cm`` is Center Offset, from the tray end to the
+    centre of holder 1; ``holder_spacing_cm`` is Center Separation between
+    holder centres; ``holder_count`` is Max # of Discrete Samples, capped at 8
+    (Discrete Sample Selection.vi). Holder n sits at Center Offset + (n - 1) x
+    Center Separation. Here the offset is measured from ``tray_top_cm``, the
+    home-end edge of the tray, which matches LabVIEW when Home & Tray Ref puts
+    the tray reference at the home end; the far-end tray reference case is not
+    modelled. The VIs store no site values (all zero; the real ones lived in
+    the runtime file LONG CORE.SET UP), so the defaults here are placeholders
+    and stay out of ``calibrated`` until an operator enters measured values
+    (reconstructions/sample_handler/DISCRETE_HOLDER_GEOMETRY.md).
     """
 
     track_length_cm: float = 170.0
@@ -163,6 +170,11 @@ class TrackGeometry:
         """Leader, sample and trailer intervals from the tray reference."""
         end = self.sample_length_cm
         return (-self.leader_length_cm, 0.0), (0.0, end), (end, end + self.trailer_length_cm)
+
+    @property
+    def holders_calibrated(self) -> bool:
+        """True once Center Offset, Center Separation and holder count were entered, not placeholders."""
+        return set(self.HOLDERS) <= self.calibrated
 
     @property
     def tray_top_cm(self) -> float:
@@ -372,6 +384,10 @@ class InstrumentState:
     # measured or treated (None between holders or with no tray run).
     tray_contents: tuple[tuple[int, str], ...] = ()
     active_holder: int | None = None
+    # Wall-clock time (time.time()) of the latest completed homing, and whose
+    # track it was. Holder track positions follow from that homing.
+    homed_at: float | None = None
+    homed_provenance: Provenance = Provenance.NONE
 
     def __post_init__(self):
         object.__setattr__(self, "coils", MappingProxyType(dict(self.coils)))
@@ -492,6 +508,12 @@ def derive_alarms(state: InstrumentState, now: float) -> tuple[Alarm, ...]:
     if (geometry.SCALARS - set(geometry.INPUT_BITS) - geometry.calibrated
             or any(not station.calibrated for station in geometry.stations)):
         alarms.append(Alarm("info", "GEOMETRY_UNCALIBRATED", "Track geometry is uncalibrated", "geometry"))
+    if not geometry.holders_calibrated:
+        alarms.append(Alarm(
+            "info", "HOLDERS_UNCALIBRATED",
+            "Tray holder positions are placeholders: enter the measured Center Offset and Center Separation",
+            "geometry",
+        ))
     if set(geometry.INPUT_BITS) - geometry.calibrated:
         alarms.append(Alarm("info", "INPUT_MAPPING_UNVERIFIED", "Track input-bit mapping is unverified", "geometry"))
     for name in ("x", "y", "z"):

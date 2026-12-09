@@ -145,7 +145,8 @@ class ActionBuilderTests(unittest.TestCase):
         )
         self.assertLess(squid_index, treatment_index)
 
-    def test_susceptibility_uses_background_and_sample_only(self):
+    def test_susceptibility_is_refused_with_a_plain_message(self):
+        # The instrument has no MS module; the enum stays for old LabVIEW queue files.
         step = QueueStep(
             sample=SampleMetadata("MS-1"),
             measurement_type=MeasurementType.MAGNETIC_SUSCEPTIBILITY,
@@ -154,10 +155,11 @@ class ActionBuilderTests(unittest.TestCase):
             measurement_mode=MeasurementMode.DISCRETE,
             discrete=DiscreteMeasurementParameters(positions_mm=(1.0, 2.0)),
         )
-        actions = ActionBuilder().build(QueuePlan((step,), HomingPolicy.NEVER))
-        daq = [action for action in actions if action.opcode is ActionOpcode.MS_DAQ]
-        self.assertEqual([action.daq_type for action in daq], [DAQType.BACKGROUND, DAQType.SAMPLE])
-        self.assertFalse(any(action.move_target is MoveTarget.HOME for action in actions))
+        self.assertIs(QueueStep.from_dict(step.to_dict()).measurement_type, MeasurementType.MAGNETIC_SUSCEPTIBILITY)
+        with self.assertRaises(DomainValidationError) as raised:
+            ActionBuilder().build(QueuePlan((step,), HomingPolicy.NEVER))
+        self.assertIn("no magnetic susceptibility meter", str(raised.exception))
+        self.assertIn("MS-1", str(raised.exception))
 
 
 class CalculationTests(unittest.TestCase):
