@@ -76,7 +76,6 @@ class MainWindow(QMainWindow):
         self.resize(1440, 900)
         self.setMinimumSize(1080, 700)
         self._build_ui()
-        self._guard_run_preview()
         self.set_theme(self.theme_mode, persist=False)
         self._restore()
         self.show_page("Overview")
@@ -381,23 +380,6 @@ class MainWindow(QMainWindow):
         """The homing routine: one MOVE Home (Looking for Home Switch, then Move Done)."""
         parameters = {} if velocity_cm_s is None else {"velocity_cm_s": velocity_cm_s}
         return (Action(ActionOpcode.MOVE, purpose=purpose, move_target=MoveTarget.HOME, parameters=parameters),)
-
-    def _guard_run_preview(self) -> None:
-        """Show the plan start_run would execute; show a refused plan as text, never raise."""
-        page = self.pages["Run"]
-        original = page.preview
-
-        def preview() -> None:
-            if self.engine.active or not self.queue_steps:
-                return original()
-            try:
-                actions = self.build_run_actions()
-            except DomainValidationError as exc:
-                page.actions.setPlainText(f"Cannot build this run: {exc}")
-                return
-            page.actions.setPlainText("\n".join(self._format_action(i, a) for i, a in enumerate(actions, 1)))
-
-        page.preview = preview
 
     def start_run(self) -> None:
         if not self.queue_steps or self.engine.active: return

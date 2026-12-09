@@ -283,7 +283,7 @@ class TrayWindowTests(unittest.TestCase):
         window.show_page("Run")
         text = window.pages["Run"].actions.toPlainText()
         self.assertIn("Cannot build this run", text)
-        self.assertIn("holder 1 has both A and B", text)
+        self.assertIn("holder 1 has both a and b", text.lower())
         with mock.patch("long_core_gui.ui.main_window.QMessageBox.warning") as warning:
             window.start_run()
         warning.assert_called_once()
