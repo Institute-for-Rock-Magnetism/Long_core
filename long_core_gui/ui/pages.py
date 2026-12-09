@@ -47,7 +47,7 @@ from .recipe_dialog import RecipeDialog, measurement_choices
 from .specimen_search import (
     exact_specimen, matching_specimens, specimen_choice_text, specimen_search_matches,
 )
-from .tray import can_hold_cup, cup_capacity, cups_in_use, free_cups, tray_count
+from .tray import can_hold_cup, cup_capacity, cups_in_use, free_cups, plain_message, tray_count, tray_problem
 from .theme import palette_for, style_token
 from .twin.compact import RunTwinPanel
 from .widgets import (
@@ -664,6 +664,12 @@ class QueuePage(QWidget):
         self._toolbar_buttons["Clear"] = clear
         tray_row.addWidget(clear)
         panel.body.addLayout(tray_row)
+        self.tray_notice = QLabel("")
+        self.tray_notice.setObjectName("statusLine")
+        self.tray_notice.setWordWrap(True)
+        set_dynamic_property(self.tray_notice, "level", "warning")
+        self.tray_notice.setVisible(False)
+        panel.body.addWidget(self.tray_notice)
 
         self.table = QTableWidget(0, len(self.QUEUE_COLUMNS))
         self.table.setHorizontalHeaderLabels(list(self.QUEUE_COLUMNS))
@@ -1372,6 +1378,8 @@ class QueuePage(QWidget):
         steps = self.window.queue_steps
         if self.window.engine.active:
             return "A run is in progress."
+        if getattr(getattr(self.window, "motion", None), "active", False):
+            return "The track is moving; wait for it to stop."
         if not steps:
             return "Add samples to the queue first."
         capacity = cup_capacity(self._tray_geometry())
@@ -1381,7 +1389,21 @@ class QueuePage(QWidget):
                 return "Put 1 to 8 samples on the tray (select rows, then Put on tray)."
             if on_tray > capacity:
                 return f"The tray holds {capacity} samples; take {on_tray - capacity} off the tray."
+            return self.tray_problem()
         return ""
+
+    def tray_problem(self) -> str:
+        """Why the rows on the tray cannot run together (e.g. mixed treatments); '' when they can."""
+        geometry = self._tray_geometry()
+        if geometry is None:
+            return ""
+        problem = tray_problem(self.window.queue_steps, geometry)
+        if problem and "same treatment" in problem:
+            return (
+                "The samples on the tray have different treatments. The whole tray passes through the coil, "
+                "so every sample on it gets the same treatment: select a tray row and press Apply steps."
+            )
+        return problem
 
     def _update_toolbar_state(self) -> None:
         has_steps = bool(self.window.queue_steps)
@@ -1617,6 +1639,12 @@ class QueuePage(QWidget):
         if not rows:
             return
         updated = list(self.window.queue_steps)
+        # The whole tray passes through the coil, so a treatment set on one
+        # tray row is set on every tray row.
+        tray_rows = [row for row, step in enumerate(updated) if step.holder is not None]
+        whole_tray = any(updated[row].holder is not None for row in rows) and set(tray_rows) - set(rows)
+        if whole_tray:
+            rows = sorted(set(rows) | set(tray_rows))
         dropped = 0
         for row in rows:
             try:
@@ -1630,6 +1658,11 @@ class QueuePage(QWidget):
         if dropped:
             self._last_action_status = (
                 f"WARNING - {_plural(dropped, 'row')} left the tray: only Discrete steps go in cups.", "warning",
+            )
+        elif whole_tray:
+            self._last_action_status = (
+                f"READY - Applied to all {len(tray_rows)} samples on the tray: the whole tray passes through the "
+                "coil, so they share one treatment.", "ready",
             )
         self.window.changed(f"Applied step settings to {_plural(len(rows), 'queue row')}, keeping samples and cups")
         model = self.table.model()
@@ -1940,9 +1973,15 @@ class QueuePage(QWidget):
         set_chip(self.samples_chip, _plural(samples, "sample"))
         capacity = cup_capacity(self._tray_geometry())
         on_tray = tray_count(steps)
+        problem = self.tray_problem() if on_tray else ""
         tone = "accent" if 1 <= on_tray <= capacity else ("warning" if on_tray > capacity else "neutral")
+        if problem:
+            tone = "warning"
         for target in (self.tray_chip, self.tray_header_chip):
             set_chip(target, f"Tray {on_tray} of {capacity}", tone)
+            target.setToolTip(problem or "Samples on the tray for the next run (one per cup, at most 8)")
+        self.tray_notice.setText(f"WARNING - {problem}" if problem else "")
+        self.tray_notice.setVisible(bool(problem))
         self._sync_database_controls()
         self._update_specimen_actions()
         self._update_toolbar_state()
@@ -2142,12 +2181,22 @@ class RunPage(QWidget):
     def preview(self) -> None:
         if self.window.engine.active:
             return
-        from ..domain import ActionBuilder
         if not self.window.queue_steps:
             self.actions.clear()
             self._set_counts(0, 0)
             return
-        actions = ActionBuilder().build(QueuePlan(tuple(self.window.queue_steps), self.window.homing))
+        # The window builds exactly what Start run executes: only the samples on
+        # the tray, with the pre-run homing. A refused plan is shown, not raised.
+        builder = getattr(self.window, "build_run_actions", None)
+        try:
+            if callable(builder):
+                actions = builder()
+            else:
+                from ..domain import ActionBuilder
+                actions = ActionBuilder().build(QueuePlan(tuple(self.window.queue_steps), self.window.homing))
+        except (DomainValidationError, ValueError) as exc:
+            self.actions.setPlainText(f"Cannot build this run: {plain_message(exc)}")
+            return
         self.actions.setPlainText("\n".join(self.window._format_action(i, a) for i, a in enumerate(actions, 1)))
 
     def refresh(self) -> None:

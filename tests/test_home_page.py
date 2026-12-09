@@ -9,6 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import logging
 import tempfile
 import time
+from datetime import datetime
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -23,8 +24,10 @@ from long_core_gui.domain.twin import Provenance, StationKind, TrackGeometry, Tr
 from long_core_gui.infrastructure import ApplicationConfig
 from long_core_gui.services import InstrumentStateStore, WorkspaceRepository
 from long_core_gui.ui.main_window import MainWindow
+from long_core_gui.domain.tray import TrayTarget, TrayTargetKind
 from long_core_gui.ui.tray import TrayTargetChoice, backend_target
 from long_core_gui.ui.twin.schematic import TrackSchematic
+from test_run_engine import pump_until
 
 APP = QApplication.instance() or QApplication([])
 
@@ -48,7 +51,9 @@ class HomePageTests(unittest.TestCase):
         # Backend entry points the Home page calls; stubs here, nothing moves.
         self.window.move_tray_to = MagicMock(return_value=True)
         self.window.home_track = MagicMock(return_value=True)
-        self.window.set_tray_geometry = MagicMock(side_effect=self.store.set_geometry)
+        self.window.set_tray_geometry = MagicMock(
+            side_effect=lambda geometry, message="": self.store.set_geometry(geometry) or True,
+        )
         self.window.resize(1440, 900)
         self.window.show()
         self.window.show_page("Overview")
@@ -80,13 +85,15 @@ class HomePageTests(unittest.TestCase):
         self.home.move_to_target()
         self.assertEqual(self.window.move_tray_to.call_args.args, (backend_target(TrayTargetChoice.home()), "Fast"))
 
-    def test_backend_target_fallback_shapes(self):
-        with patch("long_core_gui.ui.tray._tray_target_class", return_value=None):
-            self.assertEqual(backend_target(TrayTargetChoice.home()), ("home",))
-            self.assertEqual(backend_target(TrayTargetChoice.cup(5)), ("holder", 5))
-            self.assertEqual(
-                backend_target(TrayTargetChoice.at_station(StationKind.SQUID)), ("station", StationKind.SQUID),
-            )
+    def test_choices_map_to_backend_tray_targets(self):
+        self.assertEqual(backend_target(TrayTargetChoice.home()), TrayTarget.home())
+        self.assertEqual(backend_target(TrayTargetChoice.cup(5)), TrayTarget.for_holder(5, at=StationKind.SQUID))
+        self.assertEqual(
+            backend_target(TrayTargetChoice.at_station(StationKind.AF_COIL)), TrayTarget.for_station(StationKind.AF_COIL),
+        )
+        for speed in self.window.TRAY_SPEEDS:
+            self.home.speed.set_value(speed)
+            self.assertEqual(self.home.speed.value(), speed)
 
     def test_home_track_calls_the_window(self):
         self.home.home_button.click()
@@ -137,6 +144,7 @@ class HomePageTests(unittest.TestCase):
         self.assertTrue(self.home.save_cups_button.isEnabled())
         self.home.save_cups_button.click()
         saved = self.window.set_tray_geometry.call_args.args[0]
+        self.assertIn("separation 11 cm", self.window.set_tray_geometry.call_args.kwargs["message"])
         self.assertEqual((saved.holder_offset_cm, saved.holder_spacing_cm, saved.holder_count), (6.5, 11.0, 6))
         self.assertTrue(set(saved.HOLDERS) <= set(saved.calibrated))
         self.assertEqual(saved.track_length_cm, geometry.track_length_cm)
@@ -187,6 +195,68 @@ class HomePageTests(unittest.TestCase):
             self.assertEqual(self.home._steps_columns, 4, size)
         self.home._arrange_steps(2)
         self.assertEqual(self.home._steps_grid.getItemPosition(self.home._steps_grid.indexOf(self.home.results_row))[:2], (1, 1))
+
+
+class HomeWithBackendTests(unittest.TestCase):
+    """Home against the real simulated backend (window.motion engine); no serial port."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.window = MainWindow(
+            ApplicationConfig(simulation_speed=1), WorkspaceRepository(Path(self.temp.name) / "data"),
+            logging.getLogger("test_home_backend"),
+            settings=QSettings(str(Path(self.temp.name) / "ui.ini"), QSettings.Format.IniFormat),
+        )
+        self.home = self.window.pages["Overview"]
+        self.window.show_page("Overview")
+
+    def tearDown(self):
+        if self.window.motion.active:
+            self.window.stop_tray_motion()
+            pump_until(lambda: not self.window.motion.active)
+        self.window.close()
+        self.window.deleteLater()
+        APP.processEvents()
+        self.temp.cleanup()
+
+    def test_move_starts_simulated_motion_and_stop_stops_it(self):
+        self.assertFalse(self.home.stop_button.isEnabled())
+        self.home.select_target(TrayTargetChoice.cup(4))
+        self.assertTrue(self.home.move_to_target())
+        self.assertTrue(self.window.motion.active)
+        self.assertTrue(self.home.stop_button.isEnabled())
+        self.assertFalse(self.home.move_button.isEnabled())
+        self.assertFalse(self.home.home_button.isEnabled())
+        self.assertIn("track is moving", self.window.pages["Queue"].start_block_reason())
+        self.home.stop_button.click()
+        pump_until(lambda: not self.window.motion.active)
+        self.home.refresh()
+        self.assertFalse(self.home.stop_button.isEnabled())
+        self.assertTrue(self.home.move_button.isEnabled())
+
+    def test_homed_time_shows_only_while_the_track_reports_homed(self):
+        store = self.window.instrument_state
+        when = datetime(2026, 12, 9, 14, 5).astimezone()
+        with patch.object(self.window, "tray_homed_at", return_value=when):
+            store.publish_track_sample(TrackSample(time.monotonic(), 0, 0, "IDLE", homed=True),
+                                       Provenance.SIMULATED, source="test")
+            self.home.refresh()
+            self.assertEqual(self.home.homed_chip.text(), "Homed at 14:05")
+            self.assertIn("Calibrated from home at 14:05", self.home.calibrated_note.text())
+            store.publish_track_sample(TrackSample(time.monotonic() + 1, 0, 0, "IDLE", homed=False),
+                                       Provenance.SIMULATED, source="test")
+            self.home.refresh()
+            self.assertEqual(self.home.homed_chip.text(), "Not homed now")
+            self.assertIn("Last homed at 14:05", self.home.calibrated_note.text())
+
+    def test_saved_holders_reach_the_config_and_mark_them_calibrated(self):
+        self.home.holder_offset.setValue(6.0)
+        self.assertTrue(self.home.save_tray_geometry())
+        self.assertTrue(self.window.config.track_geometry.holders_calibrated)
+        self.assertEqual(self.window.config.track_geometry.holder_offset_cm, 6.0)
+        self.assertIn("Measured values saved", self.home.measured_note.text())
+        positions = self.window.holder_track_positions_cm()
+        self.assertEqual(self.home.cups_table.item(0, 2).text().strip(), f"{positions[0]:.2f}")
 
 
 class TwinCupDrawingTests(unittest.TestCase):

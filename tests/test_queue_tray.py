@@ -168,6 +168,46 @@ class TrayCupTests(_QueueCase):
         self.assertEqual([s.discrete.positions_mm for s in after], [(0.0,)] * 3)
         self.assertTrue(self.queue.start_run_button.isEnabled())
 
+    def test_one_treatment_per_tray(self):
+        self.queue.treatment.setCurrentText(TreatmentType.DEGAUSS_XYZ.value)
+        self.queue.value.setValue(20.0)
+        self.add_manual("A", "B")
+        self.queue.value.setValue(30.0)
+        self.add_manual("C")
+        self.assertEqual(self.cups(), [1, 2, 3])
+        self.assertFalse(self.queue.start_run_button.isEnabled())
+        self.assertIn("different treatments", self.queue.start_run_button.toolTip())
+        self.assertTrue(self.queue.tray_notice.isVisibleTo(self.queue))
+        self.assertEqual(self.queue.tray_chip.property("tone"), "warning")
+        run = self.window.pages["Run"]
+        run.preview()
+        self.assertTrue(run.actions.toPlainText().startswith("Cannot build this run:"))
+        home = self.window.pages["Overview"]
+        home.refresh()
+        self.assertIn("different treatments", home.run_row.status.text())
+
+        # Apply steps on one tray row applies to the whole tray.
+        self.select_rows([0])
+        self.queue.value.setValue(40.0)
+        self.queue.apply_step_settings_to_selected()
+        self.assertEqual([s.treatment_value for s in self.window.queue_steps], [40.0, 40.0, 40.0])
+        self.assertEqual(self.cups(), [1, 2, 3])
+        self.assertIn("all 3 samples on the tray", self.queue._last_action_status[0])
+        self.assertTrue(self.queue.start_run_button.isEnabled())
+        self.assertFalse(self.queue.tray_notice.isVisibleTo(self.queue))
+        run.preview()
+        self.assertIn("holder 3", run.actions.toPlainText())
+
+    def test_rows_off_the_tray_keep_their_own_treatment(self):
+        self.add_manual(*(f"S-{i}" for i in range(1, 10)))
+        self.select_rows([8])
+        self.queue.value.setValue(55.0)
+        self.queue.apply_step_settings_to_selected()
+        values = [s.treatment_value for s in self.window.queue_steps]
+        self.assertEqual(values[8], 55.0)
+        self.assertNotIn(55.0, values[:8])
+        self.assertTrue(self.queue.start_run_button.isEnabled())
+
     def test_start_run_needs_one_to_eight_on_the_tray(self):
         self.assertFalse(self.queue.start_run_button.isEnabled())
         self.add_manual("A", "B")

@@ -12,10 +12,11 @@ from datetime import datetime
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
-from ..domain import MeasurementMode, QueueStep
+from ..domain import DomainValidationError, MeasurementMode, QueueStep
+from ..domain.tray import TrayTarget, validate_tray
 from ..domain.twin import MAX_TRAY_HOLDERS, StationKind, TrackGeometry
 
-# Named speeds, as on the Motor page (Slow, Normal, Fast).
+# Named speeds, as on the Motor page (MainWindow.TRAY_SPEEDS).
 TRAY_SPEEDS: tuple[str, ...] = ("Slow", "Normal", "Fast")
 DEFAULT_SPEED = "Normal"
 
@@ -62,41 +63,13 @@ class TrayTargetChoice:
         return f"Move the tray reference (start of the sample) to {self.label()}."
 
 
-def backend_target(choice: TrayTargetChoice) -> Any:
-    """The target passed to ``MainWindow.move_tray_to``.
-
-    Uses the backend's ``TrayTarget`` when it exists (``home()``, ``holder(n)``,
-    ``station(kind)``); otherwise a plain tuple: ``("home",)``,
-    ``("holder", n)`` or ``("station", StationKind)``.
-    """
-    tray_target = _tray_target_class()
-    if tray_target is not None:
-        try:
-            if choice.kind == "home" and hasattr(tray_target, "home"):
-                return tray_target.home()
-            if choice.kind == "holder" and hasattr(tray_target, "holder"):
-                return tray_target.holder(choice.holder)
-            if choice.kind == "station" and hasattr(tray_target, "station"):
-                return tray_target.station(choice.station)
-        except TypeError:
-            pass
+def backend_target(choice: TrayTargetChoice) -> TrayTarget:
+    """The ``TrayTarget`` passed to ``MainWindow.move_tray_to``."""
     if choice.kind == "home":
-        return ("home",)
+        return TrayTarget.home()
     if choice.kind == "holder":
-        return ("holder", choice.holder)
-    return ("station", choice.station)
-
-
-def _tray_target_class():
-    for module in ("long_core_gui.domain.twin", "long_core_gui.domain", "long_core_gui.services.tray"):
-        try:
-            imported = __import__(module, fromlist=["TrayTarget"])
-        except ImportError:
-            continue
-        found = getattr(imported, "TrayTarget", None)
-        if found is not None:
-            return found
-    return None
+        return TrayTarget.for_holder(choice.holder, at=CUP_STATION)
+    return TrayTarget.for_station(choice.station)
 
 
 # ------------------------------------------------------------------- cups
@@ -171,12 +144,38 @@ def homed_time_text(value: Any) -> str:
 
 
 def homed_at(window: Any, snapshot: Any = None) -> Any:
-    """The backend's homed timestamp from instrument state (or the window)."""
-    for source in (snapshot, window):
-        if source is None:
-            continue
-        for name in ("homed_at", "homed_timestamp", "track_homed_at"):
-            value = getattr(source, name, None)
-            if value is not None and not callable(value):
-                return value
-    return None
+    """Time of the latest completed homing: ``window.tray_homed_at()``, else the snapshot's ``homed_at``.
+
+    It is never cleared, so show it only while the track still reports homed.
+    """
+    getter = getattr(window, "tray_homed_at", None)
+    if callable(getter):
+        try:
+            return getter()
+        except Exception:
+            return None
+    return getattr(snapshot, "homed_at", None) if snapshot is not None else None
+
+
+def tray_problem(steps: Sequence[QueueStep], geometry: TrackGeometry) -> str:
+    """Why the samples on the tray cannot run together, in words; '' when they can."""
+    on_tray = [step for step in steps if step.holder is not None]
+    if not on_tray:
+        return ""
+    try:
+        validate_tray(on_tray, geometry)
+    except DomainValidationError as exc:
+        return plain_message(exc)
+    return ""
+
+
+def plain_message(exc: Exception) -> str:
+    """A DomainValidationError's messages as one sentence."""
+    errors = getattr(exc, "errors", None)
+    if isinstance(errors, Mapping):
+        parts = [str(m) for messages in errors.values() for m in (messages if isinstance(messages, (list, tuple)) else [messages])]
+        if parts:
+            text = "; ".join(parts)
+            return text[:1].upper() + text[1:] + ("" if text.endswith(".") else ".")
+    text = str(exc)
+    return text[:1].upper() + text[1:]

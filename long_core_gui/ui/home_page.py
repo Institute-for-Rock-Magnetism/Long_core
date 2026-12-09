@@ -159,7 +159,7 @@ class HomePage(QWidget):
 
     TICK_MS = 33
     LABEL_PERIOD_S = 0.25
-    CUP_COLUMNS = ("Holder", "Centre (cm)", "Track (cm)", "Sample")
+    CUP_COLUMNS = ("Holder", "Centre (cm)", "At SQUID (cm)", "Sample")
     NARROW_WIDTH = 720  # below this page width the four step rows form a 2 x 2 grid
 
     def __init__(self, window: "MainWindow", now_provider: Callable[[], float] = time.monotonic) -> None:
@@ -286,17 +286,21 @@ class HomePage(QWidget):
         self.target_chip = chip("None selected")
         speed_label = QLabel("Speed")
         speed_label.setObjectName("fieldLabel")
-        self.speed = SegmentedControl([(name, name) for name in TRAY_SPEEDS], DEFAULT_SPEED)
+        speeds = tuple(getattr(self.window, "TRAY_SPEEDS", TRAY_SPEEDS))
+        self.speed = SegmentedControl([(name, name) for name in speeds], DEFAULT_SPEED if DEFAULT_SPEED in speeds else speeds[0])
         self.speed.setToolTip("Slow 500, Normal 2000, Fast 6000 steps/s (the Motor page presets)")
         self.speed.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.move_button = button("Move", "primary")
         self.move_button.clicked.connect(self.move_to_target)
+        self.stop_button = button("Stop", "dangerOutline", tooltip="Stop the homing or move now")
+        self.stop_button.clicked.connect(self.stop_motion)
         move_row.addWidget(target_label)
         move_row.addWidget(self.target_chip)
         move_row.addStretch(1)
         move_row.addWidget(speed_label)
         move_row.addWidget(self.speed)
         move_row.addWidget(self.move_button)
+        move_row.addWidget(self.stop_button)
         panel.body.addLayout(move_row)
         self.target_note = QLabel("Click home, a cup or a station on the drawing to choose where to move.")
         self.target_note.setObjectName("mutedNote")
@@ -337,7 +341,7 @@ class HomePage(QWidget):
         for col, tip in enumerate((
             "Holder (cup) number",
             "Holder centre from the tray reference point: Center offset + (n - 1) x Center separation",
-            "Holder centre on the track now (from the home end), once known",
+            "Track position of the tray reference that puts this holder under the SQUID",
             "Sample in the holder for the next run",
         )):
             self.cups_table.horizontalHeaderItem(col).setToolTip(tip)
@@ -458,9 +462,15 @@ class HomePage(QWidget):
     def _hardware(self) -> bool:
         return bool(getattr(self.window.config, "hardware_enabled", False))
 
+    def _motion_active(self) -> bool:
+        motion = getattr(self.window, "motion", None)
+        return bool(getattr(motion, "active", False))
+
     def _blocked_reason(self) -> str:
         if self.window.engine.active:
             return "A run is in progress."
+        if self._motion_active():
+            return "The track is moving; wait for it or press Stop."
         motor = self.window.pages.get("Motor test") if isinstance(getattr(self.window, "pages", None), dict) else None
         if motor is not None and getattr(motor, "busy", False):
             return "The Motor page is busy."
@@ -479,6 +489,13 @@ class HomePage(QWidget):
         result = bool(mover(backend_target(target), speed))
         self.refresh()
         return result
+
+    def stop_motion(self) -> None:
+        """Stop a homing or move started from Home (the window's motion engine)."""
+        stopper = getattr(self.window, "stop_tray_motion", None)
+        if callable(stopper):
+            stopper()
+        self.refresh()
 
     def home_track(self) -> bool:
         if self._blocked_reason():
@@ -551,6 +568,9 @@ class HomePage(QWidget):
 
     def _measured(self) -> bool:
         geometry = self._geometry()
+        calibrated = getattr(geometry, "holders_calibrated", None)
+        if isinstance(calibrated, bool):
+            return calibrated
         return set(geometry.HOLDERS) <= set(geometry.calibrated)
 
     def _show_measured_state(self) -> None:
@@ -582,9 +602,19 @@ class HomePage(QWidget):
         if not callable(setter):
             QMessageBox.information(self, "Cannot save cups", "Saving cup positions is not available in this build.")
             return False
-        setter(candidate.with_holders(
-            candidate.holder_offset_cm, candidate.holder_spacing_cm, candidate.holder_count, calibrated=True,
-        ))
+        saved = setter(
+            candidate.with_holders(
+                candidate.holder_offset_cm, candidate.holder_spacing_cm, candidate.holder_count, calibrated=True,
+            ),
+            message=(
+                f"Tray holders saved: centre offset {candidate.holder_offset_cm:g} cm, separation "
+                f"{candidate.holder_spacing_cm:g} cm, {candidate.holder_count} holders"
+            ),
+        )
+        if saved is False:
+            set_dynamic_property(self.cups_status, "level", "warning")
+            _set_text(self.cups_status, "NOT SAVED - Wait for the track to stop, then Save again.")
+            return False
         self.twin.set_preview_geometry(None)
         self._load_editor_from_geometry()
         return True
@@ -641,6 +671,9 @@ class HomePage(QWidget):
         if blocked:
             self.move_button.setToolTip(blocked)
         self.move_button.setEnabled(self._selected is not None and not blocked)
+        # On hardware the Motor page moves the track and has its own Stop.
+        self.stop_button.setVisible(not hardware)
+        self.stop_button.setEnabled(self._motion_active())
         self.home_button.setEnabled(not blocked)
         savable = self._candidate is not None and (self._is_unsaved() or not self._measured())
         self.save_cups_button.setEnabled(savable and not self.window.engine.active)
@@ -659,14 +692,20 @@ class HomePage(QWidget):
         else:
             set_chip(self.position_chip, "Tray position not read")
 
+        # The homing time is never cleared, so it counts only while the track
+        # still reports homed.
         homed_text = homed_time_text(homed_at(self.window, snap))
         sample = track.last
-        if homed_text:
+        is_homed = sample is not None and sample.homed
+        if is_homed and homed_text:
             set_chip(self.homed_chip, f"Homed at {homed_text}", "success")
             _set_text(self.calibrated_note, f"Calibrated from home at {homed_text}.")
-        elif sample is not None and sample.homed:
+        elif is_homed:
             set_chip(self.homed_chip, "Homed", "success")
             _set_text(self.calibrated_note, "Calibrated from home.")
+        elif homed_text:
+            set_chip(self.homed_chip, "Not homed now", "warning")
+            _set_text(self.calibrated_note, f"Last homed at {homed_text}; home again before trusting positions.")
         else:
             set_chip(self.homed_chip, "Not homed yet", "warning")
             _set_text(self.calibrated_note, "Not homed yet: track positions are estimates until the track is homed.")
@@ -679,10 +718,16 @@ class HomePage(QWidget):
             status = "Simulation: nothing is sent to the instrument."
             level = "neutral"
             set_chip(self.mode_chip, "Simulation only")
-        if not (homed_text or (sample is not None and sample.homed)):
+        if not is_homed:
             status = f"{status} Home the track first."
         _set_text(self.setup_status, status)
         set_dynamic_property(self.setup_status, "level", level)
+
+    def _start_problem(self) -> str:
+        """The Queue page's reason a run cannot start (mixed treatments, too many cups...)."""
+        queue = self.window.pages.get("Queue") if isinstance(getattr(self.window, "pages", None), dict) else None
+        reason = getattr(queue, "start_block_reason", None)
+        return reason() if callable(reason) else ""
 
     def _refresh_database(self) -> None:
         session = self.window.database_session
@@ -728,6 +773,9 @@ class HomePage(QWidget):
         if engine.active:
             run_status = "The run is paused." if state == "Paused" else "A run is in progress."
             run_tone = "warning" if state == "Paused" else "accent"
+        elif on_tray and self._start_problem():
+            run_status = self._start_problem()
+            run_tone = "warning"
         elif on_tray:
             run_status = f"Ready: {_plural(on_tray, 'cup')}. The run homes first."
             run_tone = "neutral"
