@@ -216,7 +216,7 @@ class InstrumentTwinUiTests(unittest.TestCase):
         pill = twin.schematic.last_target_pill_rect
         self.assertIsNotNone(pill)
         self.assertAlmostEqual(pill.center().x(), expected_x, delta=1.5)
-        self.assertIn("Degauss stage #2", twin.schematic.last_target_label)
+        self.assertIn("Degauss stage 2", twin.schematic.last_target_label)
         self.assertIn("≈", twin.schematic.last_target_label)
         self.assertIn(f"{stage2_cm:.1f} cm", twin.schematic.last_target_label)
 
@@ -234,7 +234,7 @@ class InstrumentTwinUiTests(unittest.TestCase):
 
         expected_x_2 = twin.schematic.last_rail_rect.left() + (62.0 / cal_geom.track_length_cm) * twin.schematic.last_rail_rect.width()
         self.assertAlmostEqual(twin.schematic.last_target_x, expected_x_2, delta=1.0)
-        self.assertEqual(twin.schematic.last_target_label, "Target · 62.0 cm")
+        self.assertEqual(twin.schematic.last_target_label, "Target: 62.0 cm")
 
     def test_on_tick_throttles_label_resync_by_version_or_one_second(self):
         twin = self.window.pages["Twin"]
@@ -317,3 +317,73 @@ class InstrumentTwinUiTests(unittest.TestCase):
         self.assertLessEqual(twin.schematic.last_station_labels_bottom, twin.schematic.height())
         self.assertIn("st", twin._track_steps.text())
         self.assertIn("st/s", twin._track_steps.text())
+
+    def test_twin_and_run_schematic_show_no_ms_or_irm_instruments(self):
+        """This instrument has no MS meter or IRM pulse magnet; the twin must not draw them."""
+        import re
+        from unittest.mock import patch
+
+        from PySide6.QtGui import QPainter
+        from PySide6.QtWidgets import QLabel
+
+        drawn: list[str] = []
+
+        class RecordingPainter(QPainter):
+            def drawText(self, *args):
+                drawn.extend(arg for arg in args if isinstance(arg, str))
+                return super().drawText(*args)
+
+        twin = self.window.pages["Twin"]
+        run_twin = self.window.pages["Run"].twin
+        store = self.window.instrument_state
+        geometry = TrackGeometry()
+        store.set_geometry(geometry)
+        # Even if a feed reports an IRM coil or an MS reading, nothing about them is shown.
+        store.publish_coil(CoilState("AF", "Tracking", "X", 80.0, "mT", False, Provenance.SIMULATED, 999.8))
+        store.publish_coil(CoilState("IRM", "Firing", None, 1000.0, "Oe", False, Provenance.SIMULATED, 999.8))
+        store.publish_queue(QueueProgress(run_state="Running", action_name="SQUID DAQ", daq_type="Sample", provenance=Provenance.SIMULATED))
+        # Tray parked on the recovered MS station, heading for the IRM stage station.
+        ms_cm = geometry.station(StationKind.MS).position_cm
+        irm_cm = geometry.station(StationKind.IRM_STAGE).position_cm
+        store.publish_track_sample(
+            TrackSample(999.8, cm_to_steps(ms_cm, geometry), 5000, "INDEXING", target_steps=cm_to_steps(irm_cm, geometry), direction=1, moving=True, homed=True),
+            Provenance.SIMULATED, source="run-sim", reset=True,
+        )
+        twin.set_now_provider(lambda: 1000.0)
+        run_twin.set_now_provider(lambda: 1000.0)
+
+        ms_or_irm = re.compile(r"\b(MS|IRM)\b|Susc")
+        with patch("long_core_gui.ui.twin.schematic.QPainter", RecordingPainter):
+            for page_name, panel in (("Twin", twin), ("Run", run_twin)):
+                for size in ((1440, 900), (1080, 700)):
+                    self.window.resize(*size)
+                    self.window.show_page(page_name)
+                    panel.refresh()
+                    APP.processEvents()
+                    self.assertFalse(panel.schematic.grab().isNull())
+
+        self.assertIn("AF coil", drawn)
+        self.assertIn("SQUID", drawn)
+        offending = [text for text in drawn if ms_or_irm.search(text)]
+        self.assertEqual(offending, [], f"schematic drew MS/IRM text: {offending}")
+        self.assertNotRegex(twin.schematic.last_target_label, ms_or_irm)
+
+        self.assertEqual(tuple(twin._coil_rows), ("AF", "ARM"))
+        page_text = [label.text() for label in twin.findChildren(QLabel) if label.text()]
+        self.assertIn("AF and ARM coils", page_text)
+        offending_labels = [text for text in page_text if ms_or_irm.search(text)]
+        self.assertEqual(offending_labels, [], f"twin page shows MS/IRM text: {offending_labels}")
+        self.assertNotRegex(run_twin.summary.text(), ms_or_irm)
+
+    def test_twin_text_is_sentence_case_without_middle_dots(self):
+        from PySide6.QtWidgets import QLabel
+
+        twin = self.window.pages["Twin"]
+        self.window.show_page("Twin")
+        twin.refresh()
+        APP.processEvents()
+        texts = [label.text() for label in twin.findChildren(QLabel) if label.text()]
+        texts.extend(chip.text() for chip in twin._prov_chips.values())
+        self.assertFalse([t for t in texts if "·" in t], "middle dots in twin text")
+        self.assertFalse([t for t in texts if t in {"NO DATA", "SIMULATED", "UNCAL", "NOT HOMED"}])
+        self.assertEqual(twin._prov_chips["Track"].text(), "Track: no data")

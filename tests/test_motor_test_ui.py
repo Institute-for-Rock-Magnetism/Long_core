@@ -19,6 +19,7 @@ from long_core_gui.infrastructure import ApplicationConfig
 from long_core_gui.infrastructure.simulated_smc25 import SimulatedSmc25
 from long_core_gui.services import WorkspaceRepository
 from long_core_gui.ui.main_window import MainWindow
+from long_core_gui.ui.motor_test import MotorTestPage
 from test_run_engine import pump_until
 
 APP = QApplication.instance() or QApplication([])
@@ -49,7 +50,9 @@ class MotorTestPageTests(unittest.TestCase):
         self.page.ready.setChecked(True)
 
     def confirm(self, action, answer=YES):
-        with patch.object(QMessageBox, "question", return_value=answer) as asked:
+        # The page asks through MotorTestPage._ask(title, text, details); details
+        # carries the exact frames (shown under Show Details).
+        with patch.object(MotorTestPage, "_ask", return_value=answer == YES) as asked:
             action()
         pump_until(lambda: not self.page.busy)
         return asked
@@ -133,13 +136,55 @@ class MotorTestPageTests(unittest.TestCase):
         self.assertEqual(self.transport().writes, before)
         self.page.raw_frames.setText("@0 CX W")
         self.confirm(self.page.send_frames)
-        self.assertIn("W → poll 0", self.page.result_label.text())
+        self.assertIn("W (status 0)", self.page.result_label.text())
 
     def test_set_register(self):
         self.connect()
         self.page.register_value.setValue(5000)
         self.confirm(self.page.set_register)
         self.assertEqual(self.page.readouts["vp"].text(), "+5000 steps")
+
+    def test_jog_in_centimetres_sets_speed_once_and_explains_in_words(self):
+        self.connect()
+        geometry = self.window.config.track_geometry
+        steps = round(1.0 * geometry.steps_per_cm / 10) * 10
+        self.page.jog_distance.set_value("1")
+        self.page.speed_choice.set_value("normal")
+        asked = self.confirm(lambda: self.page.jog_move("+"))
+        title, text, details = asked.call_args.args
+        self.assertIn("away from home", text)
+        self.assertNotIn("\\r", text)  # frames stay under Show Details
+        self.assertIn("A10\\r", details)
+        self.assertIn("M2000\\r", details)
+        self.assertIn(f"N{steps}\\r  G\\r", details)
+        self.assertEqual(self.transport().position, 1000 + steps)
+        self.assertIn("now at", self.page.activity.item(0).text())
+        # The controller now has the normal profile: the next jog sends no settings.
+        asked = self.confirm(lambda: self.page.jog_move("-"))
+        self.assertNotIn("A10\\r", asked.call_args.args[2])
+        self.assertEqual(self.transport().position, 1000)
+
+    def test_go_to_position_and_limit_run_cap_speed(self):
+        self.connect()
+        geometry = self.window.config.track_geometry
+        self.page.speed_choice.set_value("fast")
+        self.page.goto_cm.setValue(round(self.page._cm(1000) + 2.0, 1))
+        self.confirm(self.page.go_to_position)
+        self.assertEqual(self.transport().position, cm_to_steps(self.page.goto_cm.value(), geometry))
+        self.assertEqual(self.transport().parameters["M"], min(6000, self.window.config.motor_test.max_speed))
+        self.page.refresh_status(); pump_until(lambda: not self.page.busy)
+        asked = self.confirm(lambda: self.page.slew("-"))
+        self.assertIn("M2000\\r", asked.call_args.args[2])
+        self.assertEqual(self.transport().position, 0)
+        self.assertIn("limit", self.page.result_label.text())
+
+    def test_motion_locked_with_a_reason_until_ready(self):
+        self.assertIn("Connect", self.page.lock_note.text())
+        self.connect()
+        self.page.ready.setChecked(False)
+        self.assertIn("at the instrument", self.page.lock_note.text())
+        self.page.ready.setChecked(True)
+        self.assertFalse(self.page.lock_note.isVisibleTo(self.page))
 
     def test_stop_always_available_and_one_session_at_a_time(self):
         self.connect()

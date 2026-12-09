@@ -280,7 +280,10 @@ class MainWindow(QMainWindow):
         elif name != "Motor test" and self.pages["Motor test"].busy:
             name = "Motor test"
         self.stack.setCurrentWidget(self.pages[name])
-        for page_name, control in self.nav_buttons.items(): control.setChecked(page_name == name)
+        for page_name, control in self.nav_buttons.items():
+            control.setChecked(page_name == name)
+            if page_name != name and control.hasFocus():
+                control.clearFocus()  # the old page's button would keep a focus outline
         refresh = getattr(self.pages[name], "refresh", None)
         if refresh: refresh()
 

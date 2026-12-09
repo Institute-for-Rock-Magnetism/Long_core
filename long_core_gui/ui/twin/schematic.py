@@ -32,18 +32,37 @@ from ...domain.twin import (
 )
 from ...services.twin_feed import InstrumentStateStore
 from ..theme import ThemePalette, active_palette
-from .formatting import STATION_SHORT_LABELS, format_cm, format_coil_amplitude
+from .formatting import (
+    display_status,
+    format_cm,
+    format_coil_amplitude,
+    nearest_visible_station,
+    station_label,
+    visible_stations,
+)
 
+# Instruments fitted on this track: the AF coil (with the ARM bias winding)
+# and the SQUID. MS and IRM stations are hidden by ``visible_stations``.
 _INSTRUMENT_KINDS = {
     StationKind.AF_COIL,
     StationKind.SQUID,
-    StationKind.MS,
-    StationKind.IRM_COIL,
 }
 _AF_PHASES = ("Ramp Up", "Tracking", "Ramp Down", "Zero")
+_AF_PHASE_LABELS = ("Ramp up", "Tracking", "Ramp down", "Zero")
+_AF_PHASE_SHORT = ("Up", "Track", "Down", "Zero")
 _AF_ACTIVE = {"Ramp Up", "Tracking", "Ramp Down"}
 _ARM_ACTIVE = {"Axial ON", "Trans. ON"}
-_IRM_ACTIVE = {"Firing", "Done"}
+
+
+def _on_fill(pal: ThemePalette) -> QColor:
+    """Text colour for labels drawn on a solid accent, orange or danger fill."""
+    return QColor("#FFFFFF") if pal.mode == "light" else QColor(pal.canvas_bg)
+
+
+def _tint(color: str, alpha: int) -> QColor:
+    tinted = QColor(color)
+    tinted.setAlpha(alpha)
+    return tinted
 
 
 class TrackSchematic(QWidget):
@@ -132,9 +151,8 @@ class TrackSchematic(QWidget):
         if compact:
             top_bar_y = 5.0
             top_bar_h = 18.0
-            callout_y = top_bar_y + top_bar_h + 2.0
+            callout_gap = 2.0
             callout_h = 18.0
-            inst_top = callout_y + callout_h + 2.0
             af_gap = 3.0
             af_strip_h = 15.0
             rail_gap = 19.0
@@ -144,25 +162,32 @@ class TrackSchematic(QWidget):
             row2_off = 13.0
             label_h = 13.0
             bottom_pad = 4.0
-            fixed_total = inst_top + af_gap + af_strip_h + rail_gap + rail_h + ruler_gap + row1_off + row2_off + label_h + bottom_pad
-            inst_h = max(28.0, min(56.0, h - fixed_total))
         else:
             top_bar_y = 8.0
             top_bar_h = 20.0
-            callout_y = top_bar_y + top_bar_h + 2.0
+            callout_gap = 4.0
             callout_h = 20.0
-            inst_top = callout_y + callout_h + 2.0
-            af_gap = 4.0
-            af_strip_h = 16.0
-            rail_gap = 24.0
-            rail_h = 28.0
+            af_gap = 5.0
+            af_strip_h = 17.0
+            rail_gap = 26.0
+            rail_h = 30.0
             ruler_gap = 5.0
             row1_off = 21.0
             row2_off = 15.0
             label_h = 14.0
             bottom_pad = 6.0
-            fixed_total = inst_top + af_gap + af_strip_h + rail_gap + rail_h + ruler_gap + row1_off + row2_off + label_h + bottom_pad
-            inst_h = max(36.0, min(64.0, (h - fixed_total) * 0.72))
+        fixed_total = (
+            top_bar_y + top_bar_h + callout_gap + callout_h + 2.0 + af_gap + af_strip_h + rail_gap
+            + rail_h + ruler_gap + row1_off + row2_off + label_h + bottom_pad
+        )
+        if compact:
+            inst_h = max(28.0, min(56.0, h - fixed_total))
+        else:
+            inst_h = max(36.0, min(92.0, (h - fixed_total) * 0.6))
+        # Centre the drawing below the banner when the panel is taller than it needs.
+        spare = max(0.0, h - fixed_total - inst_h)
+        callout_y = top_bar_y + top_bar_h + callout_gap + spare * 0.5
+        inst_top = callout_y + callout_h + 2.0
 
         af_strip_y = inst_top + inst_h + af_gap
         rail_y = af_strip_y + af_strip_h + rail_gap
@@ -171,7 +196,7 @@ class TrackSchematic(QWidget):
         station_row2_y = station_row1_y + row2_off
         self._last_station_labels_bottom = station_row2_y + label_h
 
-        all_stations_uncal = all(not s.calibrated for s in geometry.stations)
+        all_stations_uncal = all(not s.calibrated for s in visible_stations(geometry))
         bits_unverified = bool(set(geometry.INPUT_BITS) - geometry.calibrated)
 
         # 1. Top banner & compact legend
@@ -189,7 +214,7 @@ class TrackSchematic(QWidget):
             painter, geometry, cm_to_x, inst_top + inst_h * 0.5, rail_y + rail_h + 2.0, pal
         )
 
-        # 3. Instrument glyphs (AF/ARM, SQUID, MS, IRM) and their callout pills + AF 4-segment strip
+        # 3. Instrument glyphs (AF/ARM coil, SQUID) and their callout pills + AF 4-segment strip
         self._draw_instruments(
             painter,
             snap,
@@ -223,9 +248,9 @@ class TrackSchematic(QWidget):
                 ghost_readout.position_cm,
                 cm_to_x,
                 rail_rect,
-                label="SIM",
+                label="Simulated",
                 color=QColor(pal.gold_ink),
-                fill=QColor(244, 215, 139, 85),
+                fill=_tint(pal.gold_border, 85),
                 border=QColor(pal.gold_border),
                 pal=pal,
             )
@@ -295,7 +320,7 @@ class TrackSchematic(QWidget):
         # 9. Ruler ticks every 10 cm with monospace labels
         self._draw_ruler(painter, geometry, cm_to_x, rail_left, rail_right, ruler_y, compact, pal)
 
-        # 10. Waypoint station markers and staggered LabVIEW names
+        # 10. Waypoint station markers and staggered station names
         self._draw_station_labels(
             painter,
             geometry,
@@ -325,7 +350,7 @@ class TrackSchematic(QWidget):
 
         left_x = rect.left()
         if all_uncal:
-            banner_text = "Geometry uncalibrated · positions are placeholders"
+            banner_text = "Geometry not calibrated; positions are placeholders"
             bw = fm.horizontalAdvance(banner_text) + 18.0
             banner = QRectF(left_x, rect.top(), bw, rect.height())
             painter.setPen(QPen(QColor(pal.gold_border), 1.0))
@@ -339,11 +364,11 @@ class TrackSchematic(QWidget):
         right_x = rect.right()
         items: list[tuple[str, QColor, bool]] = []
         if snap.track.provenance is Provenance.SIMULATED:
-            items.append(("Hatched rail = SIM", QColor(pal.gold_ink), True))
+            items.append(("Hatched rail: simulated", QColor(pal.gold_ink), True))
         elif snap.track.provenance is Provenance.LIVE:
-            items.append(("Solid rail = LIVE", QColor(pal.teal), False))
+            items.append(("Solid rail: live", QColor(pal.teal), False))
         items.append(("Sample", QColor(pal.sample_fill_live), False))
-        items.append(("Leader/Trailer", QColor(pal.leader_fill), False))
+        items.append(("Leader and trailer", QColor(pal.leader_fill), False))
 
         legend_font = QFont("Segoe UI", 7.5 if compact else 8)
         painter.setFont(legend_font)
@@ -381,7 +406,7 @@ class TrackSchematic(QWidget):
     ) -> None:
         inst_color = QColor(*pal.guide_inst)
         way_color = QColor(*pal.guide_way)
-        for station in geometry.stations:
+        for station in visible_stations(geometry):
             x = cm_to_x(station.position_cm)
             is_inst = station.kind in _INSTRUMENT_KINDS
             pen_style = Qt.PenStyle.SolidLine if station.calibrated else Qt.PenStyle.DashLine
@@ -408,7 +433,6 @@ class TrackSchematic(QWidget):
         geometry = snap.geometry
         af_coil = snap.coils.get("AF")
         arm_coil = snap.coils.get("ARM")
-        irm_coil = snap.coils.get("IRM")
 
         af_station = geometry.station(StationKind.AF_COIL)
         self._draw_af_arm_glyph(
@@ -422,19 +446,6 @@ class TrackSchematic(QWidget):
             painter, squid_station, cm_to_x(squid_station.position_cm),
             callout_y, callout_h, inst_top, inst_h, rail_y, rail_h,
             snap, all_uncal, compact, pal,
-        )
-
-        ms_station = geometry.station(StationKind.MS)
-        ms_active = snap.queue.action_name == "MS DAQ" or snap.queue.daq_type == "Zero MS"
-        self._draw_ms_glyph(
-            painter, ms_station, cm_to_x(ms_station.position_cm),
-            callout_y, callout_h, inst_top, inst_h, ms_active, all_uncal, compact, pal,
-        )
-
-        irm_station = geometry.station(StationKind.IRM_COIL)
-        self._draw_irm_glyph(
-            painter, irm_station, cm_to_x(irm_station.position_cm),
-            callout_y, callout_h, inst_top, inst_h, irm_coil, all_uncal, compact, pal,
         )
 
     def _draw_callout_pill(
@@ -462,14 +473,16 @@ class TrackSchematic(QWidget):
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def _draw_uncal_microtag(self, painter: QPainter, x: float, y: float, pal: ThemePalette) -> None:
-        font = QFont("Segoe UI", 6.5, QFont.Weight.Bold)
+        font = QFont("Segoe UI", 6.8, QFont.Weight.DemiBold)
         painter.setFont(font)
-        tag = QRectF(x - 16.0, y, 32.0, 12.0)
+        text = "Not calibrated"
+        tw = QFontMetricsF(font).horizontalAdvance(text) + 10.0
+        tag = QRectF(x - tw / 2.0, y, tw, 13.0)
         painter.setPen(QPen(QColor(pal.gold_border), 0.8))
         painter.setBrush(QColor(pal.gold_bg))
-        painter.drawRoundedRect(tag, 4.0, 4.0)
+        painter.drawRoundedRect(tag, 5.0, 5.0)
         painter.setPen(QColor(pal.gold_ink))
-        painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, "UNCAL")
+        painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, text)
 
     def _draw_af_arm_glyph(
         self,
@@ -495,7 +508,7 @@ class TrackSchematic(QWidget):
         orange = QColor(pal.orange)
         teal = QColor(pal.teal)
 
-        bw = 62.0 if compact else 76.0
+        bw = 64.0 if compact else 84.0
         rect = QRectF(cx - bw / 2.0, inst_top, bw, inst_h)
 
         if af_on:
@@ -534,7 +547,7 @@ class TrackSchematic(QWidget):
         painter.drawText(
             QRectF(rect.left(), rect.top() + 2.0, rect.width(), rect.height() * 0.54),
             Qt.AlignmentFlag.AlignCenter,
-            "AF COIL",
+            "AF coil",
         )
         painter.setFont(QFont("Segoe UI", 6.4 if compact else 7, QFont.Weight.DemiBold))
         painter.setPen(teal if arm_on else QColor(pal.muted))
@@ -548,17 +561,19 @@ class TrackSchematic(QWidget):
         if af_on or af_status == "Zero":
             amp = format_coil_amplitude(af)
             axis_txt = f" {af.axis}" if af and af.axis else ""
-            parts.append(f"AF {af_status}{axis_txt} · {amp}")
+            head = f"AF {display_status(af_status).lower()}{axis_txt}"
+            parts.append(f"{head}, {amp}" if amp else head)
         if arm_on:
             amp = format_coil_amplitude(arm)
-            parts.append(f"ARM {arm_status} · {amp}")
+            head = f"ARM {display_status(arm_status).lower()}"
+            parts.append(f"{head}, {amp}" if amp else head)
         if parts:
             bg = orange if af_on else teal
-            self._draw_callout_pill(painter, cx, callout_y, callout_h, " | ".join(parts), bg, QColor("#ffffff"), compact=compact)
+            self._draw_callout_pill(painter, cx, callout_y, callout_h, "; ".join(parts), bg, _on_fill(pal), compact=compact)
         elif not all_uncal and not station.calibrated:
             self._draw_uncal_microtag(painter, cx, callout_y + 3.0, pal)
 
-        labels = ("Up", "Track", "Down", "Zero") if compact else _AF_PHASES
+        labels = _AF_PHASE_SHORT if compact else _AF_PHASE_LABELS
         strip_font = QFont("Segoe UI", 6.8 if compact else 7.2, QFont.Weight.Bold)
         painter.setFont(strip_font)
         sfm = QFontMetricsF(strip_font)
@@ -571,7 +586,7 @@ class TrackSchematic(QWidget):
             is_current = af_status == phase
             if is_current:
                 seg_bg = teal if phase == "Zero" else orange
-                seg_fg = QColor("#ffffff")
+                seg_fg = _on_fill(pal)
                 seg_border = seg_bg
             else:
                 seg_bg = QColor(pal.af_seg_idle_bg)
@@ -609,7 +624,7 @@ class TrackSchematic(QWidget):
         teal = QColor(pal.teal)
         danger = QColor(pal.danger)
 
-        body_w = 52.0 if compact else 64.0
+        body_w = 54.0 if compact else 70.0
         neck_w = body_w * 0.44
         neck_h = max(6.0, inst_h * 0.20)
         body_rect = QRectF(cx - body_w / 2.0, inst_top + neck_h, body_w, inst_h - neck_h)
@@ -624,7 +639,7 @@ class TrackSchematic(QWidget):
             painter.drawEllipse(body_rect.center(), body_w * 0.85, inst_h * 0.8)
 
         painter.setPen(QPen(teal if daq_on else QColor(pal.inst_idle_border), 1.6 if daq_on else 1.2))
-        painter.setBrush(QColor(pal.squid_active_fill) if daq_on else QColor(pal.squid_idle_fill))
+        painter.setBrush(_tint(pal.teal, 46) if daq_on else QColor(pal.squid_idle_fill))
         painter.drawRoundedRect(neck_rect, 3.0, 3.0)
         painter.drawRoundedRect(body_rect, 10.0, 10.0)
 
@@ -640,103 +655,19 @@ class TrackSchematic(QWidget):
 
         if has_issue:
             dot = QPointF(body_rect.right() - 6.0, body_rect.top() + 6.0)
-            painter.setPen(QPen(QColor("#ffffff"), 1.2))
+            painter.setPen(QPen(QColor(pal.squid_idle_fill), 1.2))
             painter.setBrush(danger)
             painter.drawEllipse(dot, 4.5, 4.5)
 
         if daq_on:
-            label = "DAQ On" + (" · WARN" if has_issue else "")
+            label = "Measuring; check loops" if has_issue else "Measuring"
             bg = danger if has_issue else teal
-            self._draw_callout_pill(painter, cx, callout_y, callout_h, label, bg, QColor("#ffffff"), compact=compact)
+            self._draw_callout_pill(painter, cx, callout_y, callout_h, label, bg, _on_fill(pal), compact=compact)
         elif has_issue:
             self._draw_callout_pill(
-                painter, cx, callout_y, callout_h, "SQUID WARN",
+                painter, cx, callout_y, callout_h, "Check SQUID loops",
                 QColor(pal.gold_bg), QColor(pal.gold_ink), QColor(pal.gold_border), compact=compact,
             )
-        elif not all_uncal and not station.calibrated:
-            self._draw_uncal_microtag(painter, cx, callout_y + 3.0, pal)
-
-    def _draw_ms_glyph(
-        self,
-        painter: QPainter,
-        station: Station,
-        cx: float,
-        callout_y: float,
-        callout_h: float,
-        inst_top: float,
-        inst_h: float,
-        active: bool,
-        all_uncal: bool,
-        compact: bool,
-        pal: ThemePalette,
-    ) -> None:
-        teal = QColor(pal.teal)
-        bw = 40.0 if compact else 48.0
-        bh = inst_h * 0.78
-        rect = QRectF(cx - bw / 2.0, inst_top + (inst_h - bh) / 2.0, bw, bh)
-        painter.setPen(QPen(teal if active else QColor(pal.inst_idle_border), 1.6 if active else 1.2))
-        painter.setBrush(QColor(pal.squid_active_fill) if active else QColor(pal.inst_idle_fill))
-        painter.drawRoundedRect(rect, bh / 2.0, bh / 2.0)
-
-        inner = rect.adjusted(5.0, 5.0, -5.0, -5.0)
-        painter.setPen(QPen(teal if active else QColor(pal.inst_idle_rib), 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(inner, inner.height() / 2.0, inner.height() / 2.0)
-
-        painter.setFont(QFont("Segoe UI", 7.8 if compact else 8.5, QFont.Weight.Bold))
-        painter.setPen(QColor(pal.ink))
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "MS")
-
-        if active:
-            self._draw_callout_pill(painter, cx, callout_y, callout_h, "MS DAQ On", teal, QColor("#ffffff"), compact=compact)
-        elif not all_uncal and not station.calibrated:
-            self._draw_uncal_microtag(painter, cx, callout_y + 3.0, pal)
-
-    def _draw_irm_glyph(
-        self,
-        painter: QPainter,
-        station: Station,
-        cx: float,
-        callout_y: float,
-        callout_h: float,
-        inst_top: float,
-        inst_h: float,
-        irm: CoilState | None,
-        all_uncal: bool,
-        compact: bool,
-        pal: ThemePalette,
-    ) -> None:
-        status = irm.status if irm and irm.provenance is not Provenance.NONE else ""
-        firing = status == "Firing"
-        done = status == "Done"
-        danger = QColor(pal.danger)
-        teal = QColor(pal.teal)
-        bw = 48.0 if compact else 58.0
-        bh = inst_h * 0.82
-        rect = QRectF(cx - bw / 2.0, inst_top + (inst_h - bh) / 2.0, bw, bh)
-
-        if firing:
-            glow = QRadialGradient(rect.center(), bw * 0.9)
-            glow.setColorAt(0.0, QColor(danger.red(), danger.green(), danger.blue(), 125))
-            glow.setColorAt(1.0, QColor(danger.red(), danger.green(), danger.blue(), 0))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(glow)
-            painter.drawEllipse(rect.center(), bw * 0.9, bh * 0.9)
-
-        fill = QColor(pal.danger_soft_bg) if firing else QColor(pal.irm_done_fill) if done else QColor(pal.inst_idle_fill)
-        border = danger if firing else teal if done else QColor(pal.inst_idle_border)
-        painter.setPen(QPen(border, 1.8 if firing else 1.2))
-        painter.setBrush(fill)
-        painter.drawRoundedRect(rect, 8.0, 8.0)
-
-        painter.setFont(QFont("Segoe UI", 7.8 if compact else 8.5, QFont.Weight.Bold))
-        painter.setPen(danger if firing else QColor(pal.ink))
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "IRM")
-
-        if status in _IRM_ACTIVE:
-            amp = format_coil_amplitude(irm)
-            bg = danger if firing else teal
-            self._draw_callout_pill(painter, cx, callout_y, callout_h, f"IRM {status} · {amp}", bg, QColor("#ffffff"), compact=compact)
         elif not all_uncal and not station.calibrated:
             self._draw_uncal_microtag(painter, cx, callout_y + 3.0, pal)
 
@@ -768,7 +699,9 @@ class TrackSchematic(QWidget):
         else:
             painter.fillPath(path, QColor(pal.rail_none))
 
+        # Outline only: a brush left over from the instrument glyphs would flood the rail.
         painter.setPen(QPen(QColor(pal.rail_border), 1.2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
 
         painter.setPen(QPen(QColor(*pal.rail_groove), 1.0))
@@ -817,18 +750,20 @@ class TrackSchematic(QWidget):
         self._draw_lamp(painter, rail_rect.right() + 14.0, cy, bit_lit(right_field), right_label, danger, compact, pal)
 
         home_lamp_y = rail_rect.top() - 8.0
-        self._draw_lamp(painter, home_x, home_lamp_y, bit_lit("home_switch_bit"), "HOME", teal, compact, pal, inline_right=True)
+        self._draw_lamp(painter, home_x, home_lamp_y, bit_lit("home_switch_bit"), "Home", teal, compact, pal, inline_right=True)
 
         if bits_unverified:
             font = QFont("Segoe UI", 6.8 if compact else 7.2)
             painter.setFont(font)
             painter.setPen(QColor(pal.muted))
-            tag_x = home_x + 40.0 if left_is_home else home_x - 130.0
-            tag_x = max(12.0, min(self.width() - 116.0, tag_x))
+            text = "Switch bits unverified"
+            tw = QFontMetricsF(font).horizontalAdvance(text) + 4.0
+            tag_x = home_x + 44.0 if left_is_home else home_x - tw - 44.0
+            tag_x = max(12.0, min(self.width() - tw - 4.0, tag_x))
             painter.drawText(
-                QRectF(tag_x, home_lamp_y - 6.0, 112.0, 13.0),
+                QRectF(tag_x, home_lamp_y - 6.0, tw, 13.0),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                "· bit map unverified",
+                text,
             )
 
     def _draw_lamp(
@@ -937,13 +872,12 @@ class TrackSchematic(QWidget):
             return
         tx = max(rail_rect.left(), min(rail_rect.right(), cm_to_x(readout.target_cm)))
 
-        nearest = min(geometry.stations, key=lambda s: abs(readout.target_cm - s.position_cm))
+        nearest, offset = nearest_visible_station(readout.target_cm, geometry)
         cm_txt = format_cm(readout.target_cm, readout.units_calibrated)
-        if abs(readout.target_cm - nearest.position_cm) <= 0.5:
-            station_name = STATION_SHORT_LABELS.get(nearest.kind, nearest.name)
-            label = f"Target · {station_name} · {cm_txt}"
+        if abs(offset) <= 0.5:
+            label = f"Target: {station_label(nearest)}, {cm_txt}"
         else:
-            label = f"Target · {cm_txt}"
+            label = f"Target: {cm_txt}"
 
         orange = QColor(pal.orange)
         painter.save()
@@ -957,7 +891,7 @@ class TrackSchematic(QWidget):
             QPointF(tx - 4.5, rail_rect.top() - 4.5),
             QPointF(tx + 4.5, rail_rect.top() - 4.5),
         ])
-        painter.setPen(QPen(QColor("#ffffff"), 1.0))
+        painter.setPen(QPen(QColor(*pal.target_halo), 1.0))
         painter.setBrush(orange)
         painter.drawPolygon(caret)
 
@@ -1010,13 +944,15 @@ class TrackSchematic(QWidget):
         sample_color = QColor(pal.sample_fill_live if provenance is Provenance.LIVE else pal.sample_fill_sim)
         painter.fillRect(sample, sample_color)
 
-        painter.setPen(QPen(QColor(255, 255, 255, 160), 1.0))
+        edge = _on_fill(pal)
+        edge.setAlpha(160)
+        painter.setPen(QPen(edge, 1.0))
         painter.drawLine(sample.topLeft(), sample.bottomLeft())
         painter.drawLine(sample.topRight(), sample.bottomRight())
 
         vis_sample = sample.intersected(rail_rect)
         painter.setFont(QFont("Segoe UI", 7.8, QFont.Weight.Bold))
-        painter.setPen(QColor("#ffffff"))
+        painter.setPen(_on_fill(pal))
         caption = sample_id if sample_id else "Sample"
         if vis_sample.width() >= 24.0:
             painter.drawText(vis_sample.adjusted(4.0, 0.0, -4.0, 0.0), Qt.AlignmentFlag.AlignCenter, caption)
@@ -1061,7 +997,7 @@ class TrackSchematic(QWidget):
         painter.save()
         if daq_on:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(*pal.squid_sense_fill))
+            painter.setBrush(_tint(pal.teal, 40))
             painter.drawRoundedRect(sense_rect, 5.0, 5.0)
         painter.setPen(QPen(QColor(pal.teal if daq_on else pal.inst_idle_border), 1.6 if daq_on else 1.2, Qt.PenStyle.DashLine))
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1124,7 +1060,7 @@ class TrackSchematic(QWidget):
     def _draw_no_position_notice(self, painter: QPainter, rail_rect: QRectF, pal: ThemePalette) -> None:
         painter.setFont(QFont("Segoe UI", 8.2, QFont.Weight.DemiBold))
         painter.setPen(QColor(pal.muted))
-        painter.drawText(rail_rect, Qt.AlignmentFlag.AlignCenter, "No track position data")
+        painter.drawText(rail_rect, Qt.AlignmentFlag.AlignCenter, "No track position yet")
 
     def _draw_ruler(
         self,
@@ -1178,7 +1114,7 @@ class TrackSchematic(QWidget):
         pal: ThemePalette,
     ) -> None:
         waypoints = sorted(
-            (s for s in geometry.stations if s.kind not in _INSTRUMENT_KINDS),
+            (s for s in visible_stations(geometry) if s.kind not in _INSTRUMENT_KINDS),
             key=lambda s: cm_to_x(s.position_cm),
         )
         font = QFont("Segoe UI", 7.0 if compact else 7.8, QFont.Weight.DemiBold)
@@ -1192,8 +1128,8 @@ class TrackSchematic(QWidget):
         for index, station in enumerate(waypoints):
             x = cm_to_x(station.position_cm)
             y = row1_y if index % 2 == 0 else row2_y
-            name = STATION_SHORT_LABELS.get(station.kind, station.name)
-            text = name if (all_uncal or station.calibrated) else f"{name} [UNCAL]"
+            name = station_label(station)
+            text = name if (all_uncal or station.calibrated) else f"{name} (approx.)"
             tw = fm.horizontalAdvance(text) + 6.0
             lx = max(8.0, min(widget_w - tw - 8.0, x - tw / 2.0))
 

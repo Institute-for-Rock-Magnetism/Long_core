@@ -362,7 +362,8 @@ QPushButton[kind="nav"] {
 QPushButton[kind="nav"]:hover { background: __row_hover__; color: __ink__; }
 QPushButton[kind="nav"]:checked { background: __accent_soft__; color: __accent__; }
 QPushButton[kind="nav"]:pressed { background: __surface_pressed__; }
-QPushButton[kind="nav"]:focus { border: 1px solid __focus_ring__; }
+QPushButton[kind="nav"]:focus:!checked { border: 1px solid __focus_ring__; }
+QPushButton[kind="nav"]:checked:focus { border: 1px solid transparent; }
 QFrame#sidebarSafety { background: __neutral_soft__; border: 1px solid __border__; border-radius: 12px; }
 QFrame#sidebarSafety[hardware="enabled"] { background: __warning_soft__; border-color: __warning_soft__; }
 QLabel#sidebarSafetyTitle { color: __ink__; font-size: 12px; font-weight: 700; }

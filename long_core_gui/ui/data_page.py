@@ -16,13 +16,31 @@ from PySide6.QtWidgets import (
 )
 
 from .widgets import (
+    PageHeader,
     button,
+    chip,
     configure_table,
     mono_table_item,
-    page_title,
+    set_chip,
     set_status_pill,
     status_pill,
 )
+
+_RUN_STATE_TONES = {
+    "Completed": "success",
+    "Aborted": "danger",
+    "Failed": "danger",
+    "Interrupted": "warning",
+    "Running": "accent",
+    "Paused": "warning",
+}
+
+
+def _run_label(record: dict) -> str:
+    started = str(record.get("started_at", ""))[:19].replace("T", " ")
+    state = record.get("state", "")
+    short_id = str(record.get("run_id", ""))[:8]
+    return f"{started}, {state}, run {short_id}" if started else f"{state}, run {short_id}"
 
 
 class DataPage(QWidget):
@@ -50,13 +68,18 @@ class DataPage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
-        heading, caption = page_title(
+        self.header = PageHeader(
             "Run data",
-            "Inspect recorded simulations, recover interrupted runs, and export the selected measurements.",
+            "Recorded runs and their measurements. Filter by run or sample and export to CSV.",
         )
-        root.addWidget(heading)
-        root.addWidget(caption)
-        root.addSpacing(8)
+        self.export_button = button("Export CSV", "primary", tooltip="Save the measurements shown below as CSV")
+        self.export_button.clicked.connect(self.export)
+        self.header.add_action(self.export_button)
+        self.status_pill = self.header.add_chip(status_pill("No data", "none"))
+        self.summary = self.header.add_chip(chip("0 measurements"))
+        self.run_state_chip = self.header.add_chip(chip(""))
+        self.run_state_chip.setVisible(False)
+        root.addWidget(self.header)
 
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
@@ -70,24 +93,12 @@ class DataPage(QWidget):
         self.sample.setMinimumWidth(140)
         self.run.currentIndexChanged.connect(self.filter_records)
         self.sample.currentIndexChanged.connect(self.filter_records)
-        self.export_button = button("Export CSV", "primary")
-        self.export_button.clicked.connect(self.export)
         toolbar.addWidget(run_lbl)
         toolbar.addWidget(self.run, 2)
+        toolbar.addSpacing(6)
         toolbar.addWidget(sample_lbl)
         toolbar.addWidget(self.sample, 1)
-        toolbar.addWidget(self.export_button)
         root.addLayout(toolbar)
-
-        summary_row = QHBoxLayout()
-        summary_row.setSpacing(8)
-        self.status_pill = status_pill("NO DATA", "none")
-        self.summary = QLabel("0 measurements")
-        self.summary.setObjectName("monoValue")
-        self.summary.setWordWrap(True)
-        summary_row.addWidget(self.status_pill)
-        summary_row.addWidget(self.summary, 1)
-        root.addLayout(summary_row)
 
         self.table = QTableWidget(0, len(self.FIELDS))
         self.table.setHorizontalHeaderLabels([
@@ -108,9 +119,9 @@ class DataPage(QWidget):
         self.table.horizontalHeader().setStretchLastSection(True)
         root.addWidget(self.table, 1)
 
+        self.setTabOrder(self.export_button, self.run)
         self.setTabOrder(self.run, self.sample)
-        self.setTabOrder(self.sample, self.export_button)
-        self.setTabOrder(self.export_button, self.table)
+        self.setTabOrder(self.sample, self.table)
 
     def refresh(self) -> None:
         run_id = self.run.currentData()
@@ -121,10 +132,7 @@ class DataPage(QWidget):
         self.run.clear()
         self.run.addItem("All measurements", None)
         for record in self.runs:
-            self.run.addItem(
-                f"{record.get('started_at', '')[:19]} · {record.get('state', '')} · {record['run_id'][:8]}",
-                record["run_id"],
-            )
+            self.run.addItem(_run_label(record), record["run_id"])
         self.run.setCurrentIndex(max(0, self.run.findData(run_id)))
         self.sample.clear()
         self.sample.addItem("All samples", None)
@@ -146,11 +154,14 @@ class DataPage(QWidget):
         count = len(self.records)
         self.export_button.setEnabled(count > 0)
         if count > 0:
-            set_status_pill(self.status_pill, "SIMULATED", "simulated")
+            set_status_pill(self.status_pill, "Simulated", "simulated")
         else:
-            set_status_pill(self.status_pill, "NO DATA", "none")
-        state_suffix = f" · {selected.get('state', '')}" if selected else ""
-        self.summary.setText(f"{count} measurement{'s' if count != 1 else ''}{state_suffix}")
+            set_status_pill(self.status_pill, "No data", "none")
+        set_chip(self.summary, f"{count} measurement{'s' if count != 1 else ''}")
+        run_state = str(selected.get("state", "")) if selected else ""
+        if run_state:
+            set_chip(self.run_state_chip, f"Run {run_state.lower()}", _RUN_STATE_TONES.get(run_state, "neutral"))
+        self.run_state_chip.setVisible(bool(run_state))
         self.table.setRowCount(count)
         for row, record in enumerate(self.records):
             for col, key in enumerate(self.FIELDS):

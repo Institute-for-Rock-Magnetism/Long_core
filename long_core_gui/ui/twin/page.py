@@ -26,9 +26,12 @@ from ...domain.twin import (
     TrackReadout,
     track_readout,
 )
-from ..widgets import glass_shadow
+from ..widgets import PageHeader
 from .formatting import (
+    NOT_READ,
+    SHOWN_COILS,
     coils_provenance,
+    display_status,
     format_age,
     format_cm,
     format_coil_amplitude,
@@ -36,16 +39,18 @@ from .formatting import (
     format_squid_lock,
     format_squid_value,
     format_track_telemetry,
+    nearest_visible_station,
+    station_label,
     summarize_squid_setting,
 )
 from .schematic import TrackSchematic
 
 if TYPE_CHECKING:
-    from .main_window import MainWindow
+    from ..main_window import MainWindow
 
 
 class _FlowLayout(QLayout):
-    """Wrapping horizontal layout so alarm chips never clip or scroll horizontally."""
+    """Wrapping horizontal layout so chips never clip or scroll horizontally."""
 
     def __init__(self, parent: QWidget | None = None, spacing: int = 6) -> None:
         super().__init__(parent)
@@ -80,6 +85,8 @@ class _FlowLayout(QLayout):
     def minimumSize(self) -> QSize:
         size = QSize()
         for item in self._items:
+            if item.widget() is not None and item.widget().isHidden():
+                continue
             size = size.expandedTo(item.minimumSize())
         margins = self.contentsMargins()
         return size + QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
@@ -91,6 +98,8 @@ class _FlowLayout(QLayout):
         y = area.y()
         line_h = 0
         for item in self._items:
+            if item.widget() is not None and item.widget().isHidden():
+                continue
             hint = item.sizeHint()
             next_x = x + hint.width() + self._spacing
             if next_x - self._spacing > area.right() and line_h > 0:
@@ -123,12 +132,19 @@ def _set_text(label: QLabel, text: str) -> None:
         label.setText(text)
 
 
-def _make_pill(text: str = "—", kind: str = "neutral") -> QLabel:
+def _make_pill(text: str = "", kind: str = "neutral") -> QLabel:
+    """A small state chip inside a twin card (styled by the theme's chip rules)."""
     pill = QLabel(text)
     pill.setObjectName("twinPill")
     pill.setProperty("kind", kind)
     pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
     return pill
+
+
+def _set_pill(pill: QLabel, text: str, kind: str) -> None:
+    _set_text(pill, text)
+    _set_prop(pill, "kind", kind)
+    pill.setVisible(bool(text))
 
 
 class InstrumentTwinPage(QWidget):
@@ -154,48 +170,34 @@ class InstrumentTwinPage(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(10)
+        root.setSpacing(12)
 
-        # 1. Header row: title + subtitle on left, 2x2 provenance chips on right
-        header = QHBoxLayout()
-        header.setSpacing(12)
-        title_box = QVBoxLayout()
-        title_box.setSpacing(1)
-        title = QLabel("Instrument twin")
-        title.setObjectName("twinTitle")
-        subtitle = QLabel("Display only · sends no commands")
-        subtitle.setObjectName("twinSubtitle")
-        title_box.addWidget(title)
-        title_box.addWidget(subtitle)
-        header.addLayout(title_box)
-        header.addStretch(1)
-
-        chips_grid = QGridLayout()
-        chips_grid.setContentsMargins(0, 0, 0, 0)
-        chips_grid.setHorizontalSpacing(6)
-        chips_grid.setVerticalSpacing(4)
+        # 1. Header: title, plain-language subtitle and one chip per data source.
+        self.header = PageHeader(
+            "Instrument twin",
+            "A live picture of the track, coils and SQUID. Display only; it sends no commands.",
+        )
         self._prov_chips: dict[str, QLabel] = {}
-        for idx, name in enumerate(("Track", "SQUID", "Coils", "Queue")):
-            chip = QLabel(f"{name}: NO DATA")
+        for name in ("Track", "SQUID", "Coils", "Queue"):
+            chip = QLabel(f"{name}: no data")
             chip.setObjectName("twinProvChip")
             chip.setProperty("state", "none")
             chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             self._prov_chips[name] = chip
-            chips_grid.addWidget(chip, idx // 2, idx % 2)
-        header.addLayout(chips_grid)
-        root.addLayout(header)
+            self.header.add_chip(chip)
+        root.addWidget(self.header)
 
-        # 2. Hero schematic card (~45% height)
+        # 2. Schematic of the track (takes the free height; the drawing centres itself).
         schematic_card = QFrame()
         schematic_card.setObjectName("twinSchematicCard")
-        glass_shadow(schematic_card)
         schematic_layout = QVBoxLayout(schematic_card)
         schematic_layout.setContentsMargins(8, 6, 8, 6)
         self.schematic = TrackSchematic(self._store, now_provider=self._now_provider)
         schematic_layout.addWidget(self.schematic)
-        root.addWidget(schematic_card, 5)
+        root.addWidget(schematic_card, 1)
 
-        # 3. Four glass readout cards (physical units first)
+        # 3. Four readout cards (physical units first)
         cards_row = QGridLayout()
         cards_row.setContentsMargins(0, 0, 0, 0)
         cards_row.setHorizontalSpacing(10)
@@ -206,18 +208,17 @@ class InstrumentTwinPage(QWidget):
         self._queue_card = self._build_queue_card()
         for col, (card, stretch) in enumerate((
             (self._track_card, 11),
-            (self._coils_card, 10),
-            (self._squid_card, 11),
+            (self._coils_card, 9),
+            (self._squid_card, 12),
             (self._queue_card, 10),
         )):
             cards_row.addWidget(card, 0, col)
             cards_row.setColumnStretch(col, stretch)
-        root.addLayout(cards_row, 4)
+        root.addLayout(cards_row)
 
         # 4. Alarm bar
         self._alarm_bar = QFrame()
         self._alarm_bar.setObjectName("twinAlarmBar")
-        glass_shadow(self._alarm_bar)
         self._alarm_flow = _FlowLayout(self._alarm_bar, spacing=6)
         self._alarm_flow.setContentsMargins(12, 7, 12, 7)
         root.addWidget(self._alarm_bar)
@@ -257,70 +258,77 @@ class InstrumentTwinPage(QWidget):
 
     # ---------- Card builders ----------
 
-    def _make_card(self, title: str, tone: str) -> tuple[QFrame, QVBoxLayout, QHBoxLayout]:
+    def _make_card(self, title: str) -> tuple[QFrame, QVBoxLayout, QHBoxLayout]:
         card = QFrame()
         card.setObjectName("twinCard")
-        card.setProperty("tone", tone)
-        card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        glass_shadow(card)
+        card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout = QVBoxLayout(card)
         layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(5)
+        layout.setSpacing(6)
         head = QHBoxLayout()
-        head.setSpacing(4)
-        eyebrow = QLabel(title.upper())
-        eyebrow.setObjectName("eyebrow")
-        head.addWidget(eyebrow)
+        head.setSpacing(6)
+        heading = QLabel(title)
+        heading.setObjectName("panelTitle")
+        head.addWidget(heading)
         head.addStretch(1)
         layout.addLayout(head)
         return card, layout, head
 
     def _build_track_card(self) -> QFrame:
-        card, layout, head = self._make_card("Track", "teal")
-        self._track_uncal_pill = _make_pill("UNCAL", "uncal")
-        self._track_homed_pill = _make_pill("NOT HOMED", "warn")
-        head.addWidget(self._track_uncal_pill)
-        head.addWidget(self._track_homed_pill)
-
-        self._track_pos = QLabel("—")
+        card, layout, _ = self._make_card("Track")
+        self._track_pos = QLabel(NOT_READ)
         self._track_pos.setObjectName("twinHeroValue")
         layout.addWidget(self._track_pos)
 
+        chips = QWidget()
+        chip_flow = _FlowLayout(chips, spacing=6)
+        chip_flow.setContentsMargins(0, 0, 0, 0)
+        self._track_uncal_pill = _make_pill("Not calibrated", "uncal")
+        self._track_uncal_pill.setToolTip("Steps per cm is not calibrated; positions are estimates")
+        self._track_homed_pill = _make_pill("No data", "neutral")
+        chip_flow.addWidget(self._track_uncal_pill)
+        chip_flow.addWidget(self._track_homed_pill)
+        layout.addWidget(chips)
+
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(2)
-        self._track_speed = self._add_kv(grid, 0, "Speed", mono=True)
-        self._track_rem = self._add_kv(grid, 1, "Remaining", mono=True)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(3)
+        self._track_speed = self._add_kv(grid, 0, "Speed")
+        self._track_rem = self._add_kv(grid, 1, "Remaining")
         self._track_near = self._add_kv(grid, 2, "Nearest")
         layout.addLayout(grid)
 
         layout.addStretch(1)
-        self._track_steps = QLabel("VP — st · VG — st · — st/s")
+        self._track_steps = QLabel()
         self._track_steps.setObjectName("twinSecondary")
         self._track_steps.setWordWrap(True)
+        self._track_steps.setToolTip("SMC25 counters: VP is the position register, VG the steps still to travel")
         layout.addWidget(self._track_steps)
         return card
 
     def _build_coils_card(self) -> QFrame:
-        card, layout, _ = self._make_card("Coils · AF / ARM / IRM", "rust")
+        card, layout, _ = self._make_card("AF and ARM coils")
         grid = QGridLayout()
         grid.setContentsMargins(0, 2, 0, 0)
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(6)
-        grid.setColumnStretch(2, 1)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(1, 1)
 
         self._coil_rows: dict[str, tuple[QLabel, QLabel]] = {}
-        for row, kind in enumerate(("AF", "ARM", "IRM")):
+        for index, kind in enumerate(SHOWN_COILS):
+            row = index * 2
             name_lbl = QLabel(kind)
             name_lbl.setObjectName("twinValStrong")
-            status_pill = _make_pill("—", "neutral")
-            detail_lbl = QLabel("—")
+            status_pill = _make_pill("No data", "neutral")
+            detail_lbl = QLabel("")
             detail_lbl.setObjectName("twinVal")
             detail_lbl.setWordWrap(True)
-            grid.addWidget(name_lbl, row, 0, Qt.AlignmentFlag.AlignTop)
-            grid.addWidget(status_pill, row, 1, Qt.AlignmentFlag.AlignTop)
-            grid.addWidget(detail_lbl, row, 2, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(name_lbl, row, 0, Qt.AlignmentFlag.AlignVCenter)
+            grid.addWidget(status_pill, row, 1, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            grid.addWidget(detail_lbl, row + 1, 1, Qt.AlignmentFlag.AlignTop)
+            if index:
+                grid.setRowMinimumHeight(row - 1, 22)
             self._coil_rows[kind] = (status_pill, detail_lbl)
         layout.addLayout(grid)
 
@@ -332,42 +340,47 @@ class InstrumentTwinPage(QWidget):
         return card
 
     def _build_squid_card(self) -> QFrame:
-        card, layout, head = self._make_card("SQUID · a.u.", "teal")
-        self._squid_status_pill = _make_pill("—", "neutral")
+        card, layout, head = self._make_card("SQUID (a.u.)")
+        self._squid_status_pill = _make_pill("No data", "neutral")
         head.addWidget(self._squid_status_pill)
 
         grid = QGridLayout()
         grid.setContentsMargins(0, 2, 0, 0)
-        grid.setHorizontalSpacing(5)
-        grid.setVerticalSpacing(3)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(4)
         grid.setColumnStretch(1, 1)
 
-        self._squid_rows: dict[str, tuple[QLabel, QLabel, QLabel]] = {}
+        self._squid_rows: dict[str, tuple[QLabel, QLabel]] = {}
         for row, axis in enumerate(("x", "y", "z")):
             ax_lbl = QLabel(axis.upper())
             ax_lbl.setObjectName("twinValStrong")
-            val_lbl = QLabel("—")
+            val_lbl = QLabel(NOT_READ)
             val_lbl.setObjectName("twinMono")
-            lock_pill = _make_pill("—", "neutral")
-            fj_lbl = QLabel("—")
-            fj_lbl.setObjectName("twinPill")
-            fj_lbl.setProperty("kind", "neutral")
+            lock_pill = _make_pill("", "neutral")
+            lock_pill.setVisible(False)
+            lock_pill.setToolTip("Flux-locked loop state (2G reply LC or LO)")
             grid.addWidget(ax_lbl, row, 0)
             grid.addWidget(val_lbl, row, 1)
             grid.addWidget(lock_pill, row, 2)
-            grid.addWidget(fj_lbl, row, 3)
-            self._squid_rows[axis] = (val_lbl, lock_pill, fj_lbl)
+            self._squid_rows[axis] = (val_lbl, lock_pill)
         layout.addLayout(grid)
 
+        self._squid_jumps = QLabel("")
+        self._squid_jumps.setObjectName("twinPill")
+        self._squid_jumps.setProperty("kind", "warn")
+        self._squid_jumps.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self._squid_jumps.setVisible(False)
+        layout.addWidget(self._squid_jumps, 0, Qt.AlignmentFlag.AlignLeft)
+
         layout.addStretch(1)
-        self._squid_meta = QLabel("Range — · Filter — · Slew —")
+        self._squid_meta = QLabel("")
         self._squid_meta.setObjectName("twinNote")
         self._squid_meta.setWordWrap(True)
         layout.addWidget(self._squid_meta)
         return card
 
     def _build_queue_card(self) -> QFrame:
-        card, layout, head = self._make_card("Queue", "gold")
+        card, layout, head = self._make_card("Queue")
         self._queue_state_pill = _make_pill("Idle", "neutral")
         head.addWidget(self._queue_state_pill)
 
@@ -378,21 +391,21 @@ class InstrumentTwinPage(QWidget):
 
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(6)
+        grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(3)
-        self._queue_action = self._add_kv(grid, 0, "Action", mono=True)
-        self._queue_prog = self._add_kv(grid, 1, "State")
-        self._queue_daq = self._add_kv(grid, 2, "DAQ", mono=True)
+        self._queue_action = self._add_kv(grid, 0, "Action")
+        self._queue_prog = self._add_kv(grid, 1, "Step")
+        self._queue_daq = self._add_kv(grid, 2, "Readings")
         layout.addLayout(grid)
         layout.addStretch(1)
         return card
 
     @staticmethod
-    def _add_kv(grid: QGridLayout, row: int, key: str, *, mono: bool = False) -> QLabel:
+    def _add_kv(grid: QGridLayout, row: int, key: str) -> QLabel:
         k_lbl = QLabel(key)
         k_lbl.setObjectName("twinKey")
-        v_lbl = QLabel("—")
-        v_lbl.setObjectName("twinMono" if mono else "twinVal")
+        v_lbl = QLabel("None")
+        v_lbl.setObjectName("twinVal")
         v_lbl.setWordWrap(True)
         grid.addWidget(k_lbl, row, 0, Qt.AlignmentFlag.AlignTop)
         grid.addWidget(v_lbl, row, 1, Qt.AlignmentFlag.AlignTop)
@@ -420,25 +433,18 @@ class InstrumentTwinPage(QWidget):
         self._update_alarms(snap.alarms)
 
     def _update_provenance(self, snap: InstrumentState, readout: TrackReadout, now: float) -> None:
-        # Track chip
         track_prov = snap.track.provenance
         track_t = snap.track.last.t if snap.track.last else None
         if readout.stale:
             age = format_age(now, track_t)
-            text = f"Track: STALE · {age}" if age else "Track: STALE"
-            self._set_prov("Track", text, "stale")
+            self._set_prov("Track", f"Track: stale, {age}" if age else "Track: stale", "stale")
         else:
             extra = format_playback(readout.playback_speed) if track_prov is Provenance.SIMULATED else ""
             self._set_prov_from("Track", track_prov, track_t, now, extra=extra)
 
-        # SQUID chip
         self._set_prov_from("SQUID", snap.squid.provenance, snap.squid.t, now)
-
-        # Coils chip
         c_prov, c_t = coils_provenance(snap.coils)
         self._set_prov_from("Coils", c_prov, c_t, now)
-
-        # Queue chip
         self._set_prov_from("Queue", snap.queue.provenance, snap.queue.t, now)
 
     def _set_prov_from(
@@ -451,16 +457,16 @@ class InstrumentTwinPage(QWidget):
         extra: str = "",
     ) -> None:
         if prov is Provenance.NONE:
-            self._set_prov(name, f"{name}: NO DATA", "none")
+            self._set_prov(name, f"{name}: no data", "none")
             return
         state = "live" if prov is Provenance.LIVE else "simulated"
-        parts = [f"{name}: {prov.value}"]
+        parts = [prov.value.lower()]
         if extra:
             parts.append(extra)
         age = format_age(now, timestamp)
         if age:
             parts.append(age)
-        self._set_prov(name, " · ".join(parts), state)
+        self._set_prov(name, f"{name}: {', '.join(parts)}", state)
 
     def _set_prov(self, name: str, text: str, state: str) -> None:
         chip = self._prov_chips[name]
@@ -472,63 +478,58 @@ class InstrumentTwinPage(QWidget):
         self._track_uncal_pill.setVisible(not readout.units_calibrated)
 
         if sample is None:
-            _set_text(self._track_homed_pill, "NO DATA")
-            _set_prop(self._track_homed_pill, "kind", "neutral")
+            _set_pill(self._track_homed_pill, "No data", "neutral")
         elif sample.homed:
-            _set_text(self._track_homed_pill, "HOMED")
-            _set_prop(self._track_homed_pill, "kind", "good")
+            _set_pill(self._track_homed_pill, "Homed", "good")
         else:
-            _set_text(self._track_homed_pill, "NOT HOMED")
-            _set_prop(self._track_homed_pill, "kind", "warn")
+            _set_pill(self._track_homed_pill, "Not homed", "warn")
 
         _set_text(self._track_pos, format_cm(readout.position_cm, readout.units_calibrated))
 
         if sample is None:
-            speed_txt = "—"
+            speed_txt = NOT_READ
         elif sample.moving:
             direction = f" {readout.direction}" if readout.direction else ""
             speed_txt = f"{readout.speed_cm_s:.1f} cm/s{direction}"
         else:
-            speed_txt = "0.0 cm/s · Stopped"
+            speed_txt = "Stopped"
         _set_text(self._track_speed, speed_txt)
 
         _set_text(self._track_rem, format_cm(readout.remaining_cm, readout.units_calibrated))
 
-        if readout.nearest_station is not None:
-            offset = readout.nearest_station.offset_cm
-            offset = 0.0 if abs(offset) < 0.05 else offset
-            near_txt = f"{offset:+.1f} cm from {readout.nearest_station.name}"
+        if readout.position_cm is not None:
+            station, offset = nearest_visible_station(readout.position_cm, snap.geometry)
+            name = station_label(station)
+            near_txt = f"At {name}" if abs(offset) < 0.05 else f"{offset:+.1f} cm from {name}"
         else:
-            near_txt = "—"
+            near_txt = NOT_READ
         _set_text(self._track_near, near_txt)
         _set_text(self._track_steps, format_track_telemetry(readout))
 
     def _update_coils_card(self, snap: InstrumentState) -> None:
         any_unverified = False
-        for kind in ("AF", "ARM", "IRM"):
+        for kind in SHOWN_COILS:
             pill, detail = self._coil_rows[kind]
             coil: CoilState | None = snap.coils.get(kind)
             if coil is None or coil.provenance is Provenance.NONE:
-                _set_text(pill, "—")
-                _set_prop(pill, "kind", "neutral")
-                _set_text(detail, "—")
+                _set_pill(pill, "No data", "neutral")
+                _set_text(detail, "")
                 continue
 
-            status = coil.status or "—"
-            _set_text(pill, status)
-            _set_prop(pill, "kind", self._coil_pill_kind(kind, status))
+            status = display_status(coil.status) or "Unknown"
+            _set_pill(pill, status, self._coil_pill_kind(kind, coil.status))
 
             parts: list[str] = []
             if coil.axis:
                 parts.append(coil.axis)
             amp = format_coil_amplitude(coil, verbose=False)
-            if amp != "—":
+            if amp:
                 parts.append(amp)
                 if coil.unit and not coil.unit_verified:
                     any_unverified = True
-            _set_text(detail, " · ".join(parts) if parts else "—")
+            _set_text(detail, ", ".join(parts))
 
-        note = "(?) unit unverified against hardware" if any_unverified else ""
+        note = "(?) unit not yet verified on the hardware" if any_unverified else ""
         _set_text(self._coil_note, note)
         self._coil_note.setVisible(bool(note))
 
@@ -542,55 +543,45 @@ class InstrumentTwinPage(QWidget):
         elif kind == "ARM":
             if status in {"Axial ON", "Trans. ON"}:
                 return "teal"
-        elif kind == "IRM":
-            if status == "Firing":
-                return "danger"
-            if status == "Done":
-                return "good"
         return "neutral"
 
     def _update_squid_card(self, snap: InstrumentState) -> None:
         squid = snap.squid
         if squid.provenance is Provenance.NONE:
-            _set_text(self._squid_status_pill, "—")
-            _set_prop(self._squid_status_pill, "kind", "neutral")
+            _set_pill(self._squid_status_pill, "No data", "neutral")
         else:
-            _set_text(self._squid_status_pill, squid.status)
-            _set_prop(
+            _set_pill(
                 self._squid_status_pill,
-                "kind",
+                display_status(squid.status) or "Unknown",
                 "teal" if squid.status == "DAQ On" else "neutral",
             )
 
+        jumps: list[str] = []
         for axis_name in ("x", "y", "z"):
             axis = getattr(squid, axis_name)
-            val_lbl, lock_pill, fj_lbl = self._squid_rows[axis_name]
+            val_lbl, lock_pill = self._squid_rows[axis_name]
             _set_text(val_lbl, format_squid_value(axis))
             lock_txt, lock_kind = format_squid_lock(axis)
-            _set_text(lock_pill, lock_txt)
-            _set_prop(lock_pill, "kind", lock_kind)
-            if axis.flux_jumps is None:
-                _set_text(fj_lbl, "FJ —")
-                _set_prop(fj_lbl, "kind", "neutral")
-            elif axis.flux_jumps > 0:
-                _set_text(fj_lbl, f"FJ {axis.flux_jumps}")
-                _set_prop(fj_lbl, "kind", "warn")
-            else:
-                _set_text(fj_lbl, "FJ 0")
-                _set_prop(fj_lbl, "kind", "neutral")
+            _set_pill(lock_pill, lock_txt, lock_kind)
+            if axis.flux_jumps:
+                jumps.append(f"{axis_name.upper()} {axis.flux_jumps}")
+        _set_text(self._squid_jumps, f"Flux jumps: {', '.join(jumps)}" if jumps else "")
+        self._squid_jumps.setVisible(bool(jumps))
 
         rng = summarize_squid_setting(squid, "range")
         flt = summarize_squid_setting(squid, "filter")
         slw = summarize_squid_setting(squid, "slew")
-        meta = f"Range {rng} · Filter {flt} · Slew {slw}"
+        if rng or flt or slw:
+            meta = f"Range {rng or 'not read'}; filter {flt or 'not read'}; slew {slw or 'not read'}"
+        else:
+            meta = "Range, filter and slew not read"
         if squid.position_cm is not None:
-            meta = f"{meta} · Core {squid.position_cm:.1f} cm"
+            meta = f"{meta}; core at {squid.position_cm:.1f} cm"
         _set_text(self._squid_meta, meta)
 
     def _update_queue_card(self, snap: InstrumentState) -> None:
         q = snap.queue
         state = q.run_state or "Idle"
-        _set_text(self._queue_state_pill, state)
         state_kind = {
             "Running": "teal",
             "Completed": "good",
@@ -599,31 +590,31 @@ class InstrumentTwinPage(QWidget):
             "Failed": "danger",
             "Aborted": "danger",
         }.get(state, "neutral")
-        _set_prop(self._queue_state_pill, "kind", state_kind)
+        _set_pill(self._queue_state_pill, state, state_kind)
 
         if q.queue_line_total > 0:
-            line = f"Queue line {q.queue_line_index} / {q.queue_line_total}"
+            line = f"Line {q.queue_line_index} of {q.queue_line_total}"
             if q.sample_id:
-                line = f"{line} · {q.sample_id}"
+                line = f"{line}: {q.sample_id}"
         elif q.sample_id:
-            line = f"Sample · {q.sample_id}"
+            line = f"Sample {q.sample_id}"
         else:
             line = "No active queue"
         _set_text(self._queue_line, line)
 
         if q.action_total > 0:
-            action = f"{q.action_index} / {q.action_total}"
+            action = f"{q.action_index} of {q.action_total}"
             if q.action_name:
-                action = f"{action} · {q.action_name}"
+                action = f"{action}: {q.action_name}"
         else:
-            action = q.action_name or "—"
+            action = q.action_name or "None"
         _set_text(self._queue_action, action)
-        _set_text(self._queue_prog, q.program_state or "—")
+        _set_text(self._queue_prog, q.program_state or "None")
 
         if q.daq_total > 0:
-            daq = f"{q.daq_type or 'Sample'} {q.daq_index} / {q.daq_total}"
+            daq = f"{q.daq_type or 'Sample'} {q.daq_index} of {q.daq_total}"
         else:
-            daq = "—"
+            daq = "None"
         _set_text(self._queue_daq, daq)
 
     def _update_alarms(self, alarms: tuple[Alarm, ...]) -> None:
@@ -647,9 +638,9 @@ class InstrumentTwinPage(QWidget):
         if not faults and not warnings:
             self._add_alarm_chip("No alarms", "ok")
         for alarm in faults:
-            self._add_alarm_chip(f"FAULT · {alarm.message}", "fault")
+            self._add_alarm_chip(f"Fault: {alarm.message}", "fault")
         for alarm in warnings:
-            self._add_alarm_chip(f"WARN · {alarm.message}", "warning")
+            self._add_alarm_chip(f"Warning: {alarm.message}", "warning")
         for alarm in infos:
             self._add_alarm_chip(alarm.message, "info")
         self._alarm_flow.invalidate()

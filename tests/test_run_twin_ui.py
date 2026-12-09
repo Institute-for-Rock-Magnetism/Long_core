@@ -136,9 +136,9 @@ class RunPageTwinTests(unittest.TestCase):
         APP.processEvents()
 
         self.assertEqual(run.state.text(), "Idle")
-        self.assertEqual(run.elapsed.text(), "—")
+        self.assertEqual(run.elapsed.text(), "Not started")
         self.assertEqual(run.current_action.text(), "No active action")
-        self.assertEqual(run.mode_pill.text(), "SIMULATED")
+        self.assertEqual(run.mode_pill.text(), "Simulated")
 
         # Highlighting an action updates the current-action readout and keeps the amber band.
         run.highlight_action(1)
@@ -146,7 +146,8 @@ class RunPageTwinTests(unittest.TestCase):
         self.assertEqual(len(selections), 1)
         self.assertEqual(selections[0].format.background().color().red(), 242)
         self.assertNotEqual(run.current_action.text(), "No active action")
-        self.assertNotEqual(run.current_action.text(), "—")
+        self.assertTrue(run.actions.document().findBlockByNumber(0).text().endswith(run.current_action.text()))
+        self.assertEqual(run.step_count.text(), f"1 of {run.actions.document().blockCount()}")
 
         # Starting and completing a run updates elapsed time and status pill.
         self.window.start_run()
@@ -156,7 +157,7 @@ class RunPageTwinTests(unittest.TestCase):
         self.assertEqual(run.state.text(), "Completed")
         self.assertEqual(run.elapsed.text(), "00:05")
         self.assertEqual(run.current_action.text(), "All actions completed")
-        self.assertEqual(run.twin.prov_pill.text(), "SIMULATED")
+        self.assertEqual(run.twin.prov_pill.text(), "Simulated")
         self.assertEqual(run.twin.prov_pill.property("state"), "simulated")
 
 

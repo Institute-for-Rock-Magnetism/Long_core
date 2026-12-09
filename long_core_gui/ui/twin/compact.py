@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout
 
 from ...domain.twin import Provenance, track_readout
-from ..widgets import glass_shadow, set_status_pill, status_pill
+from ..widgets import set_status_pill, status_pill
 from .formatting import format_cm
 from .schematic import TrackSchematic
 
@@ -30,24 +30,23 @@ class RunTwinPanel(QFrame):
     def __init__(self, window: "MainWindow", now_provider: Callable[[], float] = time.monotonic) -> None:
         super().__init__()
         self.setObjectName("twinSchematicCard")
-        glass_shadow(self)
         self.window = window
         self._store = window.instrument_state
         self._now_provider = now_provider
         self._last_label_at: float | None = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 6, 10, 6)
+        root.setContentsMargins(12, 8, 12, 6)
         root.setSpacing(3)
 
         head = QHBoxLayout()
         head.setSpacing(8)
         title = QLabel("Instrument twin")
-        title.setObjectName("twinCompactTitle")
-        self.prov_pill = status_pill("NO DATA", "none")
+        title.setObjectName("panelTitle")
+        self.prov_pill = status_pill("No data", "none")
         head.addWidget(title)
         head.addWidget(self.prov_pill)
-        # Let the tabular summary take the free width instead of pushing buttons off.
+        # Let the summary take the free width instead of pushing buttons off.
         self.summary = QLabel("No active queue")
         self.summary.setObjectName("twinMonoSummary")
         self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -55,7 +54,7 @@ class RunTwinPanel(QFrame):
         self.summary.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         head.addWidget(self.summary, 1)
-        self.full_view = QPushButton("Full twin view")
+        self.full_view = QPushButton("Open twin page")
         self.full_view.setObjectName("compactButton")
         self.full_view.setProperty("kind", "secondary")
         self.full_view.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -106,32 +105,34 @@ class RunTwinPanel(QFrame):
         if q.run_state and q.run_state != "Idle":
             parts.append(q.run_state)
         if q.queue_line_total > 0:
-            parts.append(f"Line {q.queue_line_index}/{q.queue_line_total}")
+            parts.append(f"line {q.queue_line_index} of {q.queue_line_total}")
         if q.sample_id:
             parts.append(q.sample_id)
         if q.action_total > 0:
-            action = f"Action {q.action_index}/{q.action_total}"
+            action = f"action {q.action_index} of {q.action_total}"
             if q.action_name:
-                action = f"{action} {q.action_name}"
+                action = f"{action}, {q.action_name}"
             parts.append(action)
         track = snap.track if snap.track.last is not None else snap.simulated_track
         readout = track_readout(track, snap.geometry, now)
         if readout.position_cm is not None:
-            parts.append(f"Tray {format_cm(readout.position_cm, readout.units_calibrated)}")
+            parts.append(f"tray at {format_cm(readout.position_cm, readout.units_calibrated)}")
 
         if readout.stale:
-            set_status_pill(self.prov_pill, "STALE", "stale")
+            set_status_pill(self.prov_pill, "Stale", "stale")
         elif snap.track.provenance is Provenance.LIVE:
-            set_status_pill(self.prov_pill, "LIVE", "live")
+            set_status_pill(self.prov_pill, "Live", "live")
         elif (
             snap.track.provenance is Provenance.SIMULATED
             or snap.queue.provenance is Provenance.SIMULATED
         ):
-            set_status_pill(self.prov_pill, "SIMULATED", "simulated")
+            set_status_pill(self.prov_pill, "Simulated", "simulated")
         else:
-            set_status_pill(self.prov_pill, "NO DATA", "none")
+            set_status_pill(self.prov_pill, "No data", "none")
 
-        text = "  ·  ".join(parts) if parts else "No active queue"
+        if parts:
+            parts[0] = parts[0][:1].upper() + parts[0][1:]
+        text = "; ".join(parts) if parts else "No active queue"
         if self.summary.text() != text:
             self.summary.setText(text)
             self.summary.setToolTip(text)

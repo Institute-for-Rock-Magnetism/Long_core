@@ -6,12 +6,13 @@ import time
 from typing import TYPE_CHECKING, Callable
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QTextCursor, QTextFormat
+from PySide6.QtGui import QColor, QGuiApplication, QTextCursor, QTextFormat
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
-    QSplitter, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTextEdit,
+    QVBoxLayout, QWidget,
 )
 
 from ..domain import (
@@ -27,10 +28,15 @@ from .recipe_dialog import RecipeDialog
 from .twin.compact import RunTwinPanel
 from .widgets import (
     MetricCard,
+    PageHeader,
+    SegmentedControl,
+    WorkPanel,
     button,
+    chip,
     configure_table,
     mono_table_item,
-    page_title,
+    notice,
+    set_chip,
     set_dynamic_property,
     set_status_pill,
     status_pill,
@@ -40,16 +46,19 @@ if TYPE_CHECKING:
     from .main_window import MainWindow
 
 
-def _heading(layout: QVBoxLayout, title: str, subtitle: str) -> None:
-    heading, caption = page_title(title, subtitle)
-    layout.addWidget(heading)
-    layout.addWidget(caption)
-    layout.addSpacing(8)
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def _field_label(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setObjectName("fieldLabel")
+    return label
 
 
 def _format_elapsed(seconds: float | None) -> str:
     if seconds is None:
-        return "—"
+        return "Not started"
     total = max(0, int(seconds))
     hours, rem = divmod(total, 3600)
     minutes, secs = divmod(rem, 60)
@@ -81,20 +90,36 @@ def _treatment_unit(treatment: TreatmentType) -> str:
 def _format_step_value(step: QueueStep) -> str:
     value = step.pause_seconds if step.pause_seconds is not None else step.treatment_value
     if value is None:
-        return "—"
+        return ""
     unit = _treatment_unit(step.treatment_type)
     formatted = f"{value:g}"
     return f"{formatted} {unit}" if unit else formatted
 
 
+_TERMINATOR_NAMES = {"\r": "CR", "\n": "LF"}
+_PARITY_NAMES = {"N": "None", "E": "Even", "O": "Odd", "M": "Mark", "S": "Space"}
+
+
+def _terminator_text(value: str) -> str:
+    """Show serial framing characters by name ("CR LF"), display only."""
+    if not value:
+        return "None"
+    return " ".join(_TERMINATOR_NAMES.get(ch, repr(ch).strip("'")) for ch in value)
+
+
 class OverviewPage(QWidget):
+    """Home: what is queued, what is running, and the one next thing to do."""
+
     def __init__(self, window: "MainWindow") -> None:
         super().__init__()
         self.window = window
+        self._activity_cache: list[str] | None = None
+        self._next_state = ""
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(12)
-        _heading(root, "Control center", "A calm view of the queue, run state, instruments, and recent events.")
+        root.setSpacing(14)
+        self.header = PageHeader("Home", "The queue, the run and recent activity at a glance.")
+        root.addWidget(self.header)
 
         row = QHBoxLayout()
         row.setSpacing(12)
@@ -102,53 +127,114 @@ class OverviewPage(QWidget):
             "queued": MetricCard("Queued steps", "0", tone="rust", mono=True),
             "results": MetricCard("Measurements", "0", tone="gold", mono=True),
             "state": MetricCard("Run state", "Idle", tone="teal"),
-            "mode": MetricCard("Operating mode", "SIM", tone="slate"),
+            "mode": MetricCard("Mode", "Simulation", tone="slate"),
         }
         for card in self.cards.values():
-            row.addWidget(card)
+            row.addWidget(card, 1)
         root.addLayout(row)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(10)
-        action_buttons = []
-        for text, page, kind in (
-            ("Open run console", "Run", "primary"),
-            ("Prepare queue", "Queue", "secondary"),
-            ("Inspect plots", "Plots", "secondary"),
+        next_panel = WorkPanel("Next step")
+        next_row = QHBoxLayout()
+        next_row.setSpacing(8)
+        self.guidance = QLabel("Add a sample to the queue to build a run.")
+        self.guidance.setObjectName("secondaryText")
+        self.guidance.setWordWrap(True)
+        next_row.addWidget(self.guidance, 1)
+        self._next_buttons: dict[str, QPushButton] = {}
+        for key, text, page in (
+            ("queue", "Add samples", "Queue"),
+            ("run", "Open run console", "Run"),
+            ("plots", "Inspect plots", "Plots"),
         ):
-            control = button(text, kind)
+            control = button(text, "secondary")
             control.clicked.connect(lambda checked=False, name=page: window.show_page(name))
-            actions.addWidget(control)
-            action_buttons.append(control)
-        actions.addStretch()
-        root.addLayout(actions)
+            self._next_buttons[key] = control
+        self._next_row = next_row
+        next_panel.body.addLayout(next_row)
+        root.addWidget(next_panel)
 
-        group = QGroupBox("Recent activity")
-        box = QVBoxLayout(group)
-        box.setContentsMargins(10, 8, 10, 10)
-        self.activity = QPlainTextEdit()
-        self.activity.setReadOnly(True)
-        self.activity.setProperty("console", True)
-        self.activity.setPlaceholderText("No operator activity yet. Queue changes, runs, and hardware events will appear here.")
-        box.addWidget(self.activity)
-        root.addWidget(group, 1)
+        activity_panel = WorkPanel("Recent activity")
+        self.activity = QListWidget()
+        self.activity.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.activity.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.activity.setUniformItemSizes(True)
+        self.activity.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.activity.setWordWrap(False)
+        self.activity.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.activity_empty = QLabel(
+            "No activity yet. Queue changes, runs and hardware events will appear here."
+        )
+        self.activity_empty.setObjectName("mutedNote")
+        self.activity_empty.setWordWrap(True)
+        activity_panel.body.addWidget(self.activity_empty)
+        activity_panel.body.addWidget(self.activity, 1)
+        root.addWidget(activity_panel, 1)
+        self.activity.setVisible(False)
 
-        for first, second in zip(action_buttons, action_buttons[1:]):
+        self._apply_next_step("empty")
+
+    def _apply_next_step(self, state: str) -> None:
+        """Make one button the filled primary action for the current state."""
+        if state == self._next_state:
+            return
+        self._next_state = state
+        queue, run, plots = (self._next_buttons[k] for k in ("queue", "run", "plots"))
+        if state == "active":
+            primary = run
+            run.setText("View run")
+            queue.setText("Edit queue")
+        elif state == "ready":
+            primary = run
+            run.setText("Open run console")
+            queue.setText("Edit queue")
+        else:
+            primary = queue
+            run.setText("Open run console")
+            queue.setText("Add samples")
+        for control in self._next_buttons.values():
+            set_dynamic_property(control, "kind", "primary" if control is primary else "secondary")
+            self._next_row.removeWidget(control)
+        order = [c for c in (queue, run, plots) if c is not primary] + [primary]
+        for control in order:
+            self._next_row.addWidget(control)
+        for first, second in zip(order, order[1:]):
             self.setTabOrder(first, second)
-        self.setTabOrder(action_buttons[-1], self.activity)
+        self.setTabOrder(order[-1], self.activity)
 
     def refresh(self) -> None:
-        self.cards["queued"].value.setText(str(len(self.window.queue_steps)))
+        steps = len(self.window.queue_steps)
+        engine = self.window.engine
+        self.cards["queued"].value.setText(str(steps))
         self.cards["results"].value.setText(str(len(self.window.results)))
-        self.cards["state"].value.setText(self.window.engine.state)
+        self.cards["state"].value.setText(engine.state)
         if not self.window.config.simulation_mode:
-            mode_text = "LOCKED"
+            mode_text = "Locked"
         elif self.window.config.hardware_enabled:
-            mode_text = "SIM + PROBES"
+            mode_text = "Simulation, probes on"
         else:
-            mode_text = "SIM ONLY"
+            mode_text = "Simulation"
         self.cards["mode"].value.setText(mode_text)
-        self.activity.setPlainText("\n".join(self.window.events[-12:][::-1]))
+
+        if engine.active:
+            self._apply_next_step("active")
+            guidance = "The run is paused. Open the run console to resume or abort." if engine.state == "Paused" \
+                else "A simulated run is in progress. Follow it on the run console."
+        elif steps:
+            self._apply_next_step("ready")
+            guidance = f"{_plural(steps, 'step')} queued. Review the action plan and start the simulation."
+        else:
+            self._apply_next_step("empty")
+            guidance = "The queue is empty. Add a sample to the queue to build a run."
+        if self.guidance.text() != guidance:
+            self.guidance.setText(guidance)
+
+        latest = self.window.events[-12:][::-1]
+        if latest != self._activity_cache:
+            self._activity_cache = list(latest)
+            self.activity.clear()
+            self.activity.addItems(latest)
+            self.activity.setVisible(bool(latest))
+            self.activity_empty.setVisible(not latest)
 
 
 class QueuePage(QWidget):
@@ -157,15 +243,18 @@ class QueuePage(QWidget):
         self.window = window
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(10)
-        _heading(root, "Measurement queue", "Build validated recipes from the recovered LabVIEW queue and action clusters.")
+        root.setSpacing(12)
+        self.header = PageHeader("Queue", "Add samples and treatment steps, then check the order before a run.")
+        self.steps_chip = self.header.add_chip(chip("0 steps"))
+        self.samples_chip = self.header.add_chip(chip("0 samples"))
+        root.addWidget(self.header)
 
-        form_box = QGroupBox("Add queue step")
-        form = QGridLayout(form_box)
-        form.setContentsMargins(12, 10, 12, 10)
+        form_panel = WorkPanel("Add a step")
+        form = QGridLayout()
+        form.setContentsMargins(0, 0, 0, 0)
         form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(6)
-        for column in range(3):
+        form.setVerticalSpacing(4)
+        for column in range(4):
             form.setColumnStretch(column, 1)
         self.sample_id = QLineEdit()
         self.sample_id.setPlaceholderText("e.g. CORE-01")
@@ -177,52 +266,57 @@ class QueuePage(QWidget):
         self.treatment.addItems([item.value for item in TreatmentType])
         self.order = QComboBox()
         self.order.addItems([item.value for item in TreatmentOrder])
+        for combo in (self.measurement, self.mode, self.treatment, self.order):
+            # Size from the column, not the longest entry, so the four columns stay even.
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
         self.value = QDoubleSpinBox()
         self.value.setRange(0, 100000)
         self.value.setDecimals(3)
+        self.value.setToolTip("Field amplitude, furnace temperature or pause length, depending on the treatment.")
         self.positions = QLineEdit("0, 10, 20")
-        self.positions.setPlaceholderText("Discrete positions in mm (e.g. 0, 10, 20)")
-        fields = [
-            ("Sample ID", self.sample_id),
-            ("Measurement", self.measurement),
-            ("Mode", self.mode),
-            ("Treatment", self.treatment),
-            ("Treatment order", self.order),
-            ("Amplitude / temp / pause", self.value),
-        ]
-        for index, (label, control) in enumerate(fields):
-            column, row = index % 3, (index // 3) * 2
-            lbl = QLabel(label)
-            lbl.setObjectName("fieldLabel")
-            form.addWidget(lbl, row, column)
-            form.addWidget(control, row + 1, column)
-        pos_lbl = QLabel("Discrete positions (mm)")
-        pos_lbl.setObjectName("fieldLabel")
-        form.addWidget(pos_lbl, 4, 0)
-        form.addWidget(self.positions, 5, 0, 1, 2)
+        self.positions.setPlaceholderText("e.g. 0, 10, 20")
+        self.positions.setToolTip("Discrete measurement positions in mm, separated by commas.")
         self.add_button = button("Add step", "primary")
         self.add_button.clicked.connect(self.add_step)
-        form.addWidget(self.add_button, 5, 2)
-        root.addWidget(form_box)
+        layout_rows = (
+            (("Sample ID", self.sample_id), ("Measurement", self.measurement),
+             ("Mode", self.mode), ("Positions (mm)", self.positions)),
+            (("Treatment", self.treatment), ("Treatment order", self.order),
+             ("Treatment value", self.value), ("", self.add_button)),
+        )
+        for block, fields in enumerate(layout_rows):
+            for column, (label, control) in enumerate(fields):
+                caption = _field_label(label)
+                if block:
+                    caption.setContentsMargins(0, 8, 0, 0)
+                form.addWidget(caption, block * 2, column)
+                form.addWidget(control, block * 2 + 1, column)
+        form_panel.body.addLayout(form)
+        root.addWidget(form_panel)
 
-        toolbar = QGridLayout()
-        toolbar.setHorizontalSpacing(8)
-        toolbar.setVerticalSpacing(6)
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
         self._toolbar_buttons: dict[str, QPushButton] = {}
-        for index, (label, callback, kind) in enumerate((
-            ("Edit recipe", self.edit_selected, "secondary"),
-            ("Duplicate", self.duplicate_selected, "secondary"),
-            ("Move up", lambda: self.move_selected(-1), "secondary"),
-            ("Move down", lambda: self.move_selected(1), "secondary"),
-            ("Remove selected", self.remove_selected, "secondary"),
-            ("Clear", self.clear, "danger"),
-            ("Import queue", self.import_plan, "secondary"),
-            ("Export queue", self.export_plan, "secondary"),
-        )):
-            control = button(label, kind)
+        # Keys are stable identifiers used by tests and wiring; labels are display text.
+        for key, label, callback, kind, tip in (
+            ("Edit recipe", "Edit", self.edit_selected, "secondary", "Edit the full recipe of the selected step"),
+            ("Duplicate", "Duplicate", self.duplicate_selected, "secondary", "Insert a copy below the selected step"),
+            ("Move up", "Move up", lambda: self.move_selected(-1), "secondary", ""),
+            ("Move down", "Move down", lambda: self.move_selected(1), "secondary", ""),
+            ("Remove selected", "Remove", self.remove_selected, "secondary", "Remove the selected steps"),
+            ("Clear", "Clear queue", self.clear, "dangerOutline", "Remove every step (asks first)"),
+            ("Import queue", "Import", self.import_plan, "secondary", "Load a queue from a JSON file"),
+            ("Export queue", "Export", self.export_plan, "secondary", "Save the queue to a JSON file"),
+        ):
+            control = button(label, kind, tooltip=tip)
             control.clicked.connect(callback)
-            toolbar.addWidget(control, index // 4, index % 4)
-            self._toolbar_buttons[label] = control
+            self._toolbar_buttons[key] = control
+            toolbar.addWidget(control)
+            if key == "Remove selected":
+                toolbar.addSpacing(6)
+            elif key == "Clear":
+                toolbar.addStretch(1)
         root.addLayout(toolbar)
 
         self.table = QTableWidget(0, 7)
@@ -234,7 +328,11 @@ class QueuePage(QWidget):
             stretch=True,
             empty_text="No queue steps yet. Enter a sample ID above and click Add step, or import a JSON queue.",
         )
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header = self.table.horizontalHeader()
+        for column in (0, 2, 4, 5):
+            # Long enum names (measurement, treatment, order) get their full width.
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setMinimumHeight(150)
         root.addWidget(self.table, 1)
 
         self.table.doubleClicked.connect(self.edit_selected)
@@ -245,8 +343,8 @@ class QueuePage(QWidget):
         self.update_fields()
 
         tab_chain = [
-            self.sample_id, self.measurement, self.mode, self.treatment,
-            self.order, self.value, self.positions, self.add_button,
+            self.sample_id, self.measurement, self.mode, self.positions,
+            self.treatment, self.order, self.value, self.add_button,
             *self._toolbar_buttons.values(), self.table,
         ]
         for first, second in zip(tab_chain, tab_chain[1:]):
@@ -381,8 +479,9 @@ class QueuePage(QWidget):
 
     def refresh(self) -> None:
         self.setEnabled(not self.window.engine.active)
-        self.table.setRowCount(len(self.window.queue_steps))
-        for row, step in enumerate(self.window.queue_steps):
+        steps = self.window.queue_steps
+        self.table.setRowCount(len(steps))
+        for row, step in enumerate(steps):
             self.table.setItem(row, 0, mono_table_item(str(row + 1), align_right=True))
             self.table.setItem(row, 1, QTableWidgetItem(step.sample.sample_id))
             self.table.setItem(row, 2, QTableWidgetItem(step.measurement_type.value))
@@ -390,10 +489,16 @@ class QueuePage(QWidget):
             self.table.setItem(row, 4, QTableWidgetItem(step.treatment_type.value))
             self.table.setItem(row, 5, QTableWidgetItem(step.treatment_order.value))
             self.table.setItem(row, 6, mono_table_item(_format_step_value(step), align_right=True))
+        samples = len({step.sample.sample_id for step in steps})
+        set_chip(self.steps_chip, _plural(len(steps), "step"), "accent" if steps else "neutral")
+        set_chip(self.samples_chip, _plural(samples, "sample"))
         self._update_toolbar_state()
 
 
 class RunPage(QWidget):
+    # Amber band behind the running action; reads on the light and dark plan box.
+    HIGHLIGHT = QColor(242, 166, 64, 110)
+
     def __init__(
         self,
         window: "MainWindow",
@@ -413,112 +518,94 @@ class RunPage(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(6)
+        root.setSpacing(8)
 
-        # Compact single-row header so the twin retains height at 1080x700.
-        controls = QHBoxLayout()
-        controls.setContentsMargins(0, 0, 0, 0)
-        controls.setSpacing(8)
-        title = QLabel("Run console")
-        title.setObjectName("runPageTitle")
-        title.setToolTip("Review the generated action sequence before execution begins.")
-        homing_lbl = QLabel("Homing")
-        homing_lbl.setObjectName("fieldLabel")
+        # One compact header row so the twin keeps its height at 1080x700.
+        self.header = PageHeader("Run")
+        self.header.title.setToolTip("Review the generated action plan before execution begins.")
         self.homing = QComboBox()
         self.homing.addItems([item.value for item in HomingPolicy])
+        self.homing.setToolTip("When the sample handler homes during the queue.")
         self.homing.currentTextChanged.connect(self.set_homing)
         self.start = button("Start simulation", "primary")
         self.start.clicked.connect(window.start_run)
         self.pause = button("Pause", "secondary")
         self.pause.clicked.connect(window.toggle_pause)
-        self.abort = button("Abort", "danger")
+        self.abort = button("Abort", "dangerOutline", tooltip="Stop at the next safe action boundary (asks first)")
         self.abort.clicked.connect(window.abort_run)
-        controls.addWidget(title)
-        controls.addSpacing(8)
-        controls.addWidget(homing_lbl)
-        controls.addWidget(self.homing)
-        controls.addStretch(1)
-        controls.addWidget(self.start)
-        controls.addWidget(self.pause)
-        controls.addWidget(self.abort)
-        root.addLayout(controls)
+        self.header.add_action(_field_label("Homing"))
+        self.header.add_action(self.homing)
+        self.header.actions.addSpacing(8)
+        for control in (self.start, self.pause, self.abort):
+            self.header.add_action(control)
+        root.addWidget(self.header)
 
+        progress_row = QHBoxLayout()
+        progress_row.setSpacing(10)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setFormat("%p%")
-        root.addWidget(self.progress)
+        self.progress.setTextVisible(False)
+        self.progress_caption = QLabel("0 of 0 actions")
+        self.progress_caption.setObjectName("mutedNote")
+        progress_row.addWidget(self.progress, 1)
+        progress_row.addWidget(self.progress_caption)
+        root.addLayout(progress_row)
 
         # The live twin sits above the run state and the action plan. Both
         # dividers are draggable so the operator can trade twin height for plan rows.
         self.twin = RunTwinPanel(window)
 
-        state_box = QGroupBox("Current state")
-        state_layout = QVBoxLayout(state_box)
-        state_layout.setContentsMargins(10, 8, 10, 8)
-        state_layout.setSpacing(6)
-
-        state_top = QHBoxLayout()
-        state_top.setSpacing(8)
+        state_box = WorkPanel("Current state")
+        self.mode_pill = status_pill("No data", "none")
+        state_box.add_header_widget(self.mode_pill)
         self.state = QLabel("Idle")
         self.state.setObjectName("runStateValue")
         self.state.setProperty("stateKind", "idle")
-        self.mode_pill = status_pill("NO DATA", "none")
-        state_top.addWidget(self.state)
-        state_top.addStretch(1)
-        state_top.addWidget(self.mode_pill)
-        state_layout.addLayout(state_top)
+        state_box.body.addWidget(self.state)
 
         self.detail = QLabel("Ready to build a plan")
         self.detail.setObjectName("mutedNote")
         self.detail.setWordWrap(True)
-        state_layout.addWidget(self.detail)
+        state_box.body.addWidget(self.detail)
 
         meta = QGridLayout()
         meta.setContentsMargins(0, 2, 0, 0)
-        meta.setHorizontalSpacing(10)
+        meta.setHorizontalSpacing(12)
         meta.setVerticalSpacing(4)
         meta.setColumnStretch(1, 1)
-
-        elapsed_key = QLabel("Elapsed")
-        elapsed_key.setObjectName("twinKey")
-        self.elapsed = QLabel("—")
+        self.elapsed = QLabel(_format_elapsed(None))
         self.elapsed.setObjectName("monoValue")
-        meta.addWidget(elapsed_key, 0, 0, Qt.AlignmentFlag.AlignTop)
-        meta.addWidget(self.elapsed, 0, 1, Qt.AlignmentFlag.AlignTop)
-
-        steps_key = QLabel("Actions")
-        steps_key.setObjectName("twinKey")
-        self.step_count = QLabel("0 / 0")
+        self.step_count = QLabel("0 of 0")
         self.step_count.setObjectName("monoValue")
-        meta.addWidget(steps_key, 1, 0, Qt.AlignmentFlag.AlignTop)
-        meta.addWidget(self.step_count, 1, 1, Qt.AlignmentFlag.AlignTop)
-
-        action_key = QLabel("Current")
-        action_key.setObjectName("twinKey")
         self.current_action = QLabel("No active action")
         self.current_action.setObjectName("twinVal")
         self.current_action.setWordWrap(True)
-        meta.addWidget(action_key, 2, 0, Qt.AlignmentFlag.AlignTop)
-        meta.addWidget(self.current_action, 2, 1, Qt.AlignmentFlag.AlignTop)
+        for row, (key_text, value) in enumerate((
+            ("Elapsed", self.elapsed), ("Actions", self.step_count), ("Current action", self.current_action),
+        )):
+            key = QLabel(key_text)
+            key.setObjectName("twinKey")
+            meta.addWidget(key, row, 0, Qt.AlignmentFlag.AlignTop)
+            meta.addWidget(value, row, 1, Qt.AlignmentFlag.AlignTop)
+        state_box.body.addLayout(meta)
+        state_box.body.addStretch(1)
 
-        state_layout.addLayout(meta)
-        state_layout.addStretch(1)
-
-        action_box = QGroupBox("Auditable action plan")
-        action_layout = QVBoxLayout(action_box)
-        action_layout.setContentsMargins(10, 8, 10, 8)
+        action_box = WorkPanel("Action plan")
         self.actions = QPlainTextEdit()
         self.actions.setReadOnly(True)
         self.actions.setProperty("console", True)
-        self.actions.setPlaceholderText("The validated action sequence will appear here before execution.")
-        action_layout.addWidget(self.actions)
+        self.actions.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.actions.setPlaceholderText("Add steps to the queue to see the action plan the run will execute.")
+        action_box.body.addWidget(self.actions, 1)
 
         self.lower_split = QSplitter(Qt.Orientation.Horizontal)
         self.lower_split.setChildrenCollapsible(False)
         self.lower_split.addWidget(state_box)
         self.lower_split.addWidget(action_box)
         self.lower_split.setStretchFactor(0, 1)
-        self.lower_split.setStretchFactor(1, 3)
+        self.lower_split.setStretchFactor(1, 2)
+        self.lower_split.setSizes([300, 600])
 
         self.split = QSplitter(Qt.Orientation.Vertical)
         self.split.setChildrenCollapsible(False)
@@ -553,6 +640,12 @@ class RunPage(QWidget):
             return 0
         return self.actions.document().blockCount()
 
+    def _set_counts(self, done: int, total: int) -> None:
+        self.step_count.setText(f"{done} of {total}")
+        caption = f"{done} of {total} action{'' if total == 1 else 's'}"
+        if self.progress_caption.text() != caption:
+            self.progress_caption.setText(caption)
+
     def _update_elapsed(self) -> None:
         if self._run_started_at is not None and self.window.engine.active:
             self._elapsed_seconds = max(0.0, self._clock() - self._run_started_at)
@@ -564,12 +657,10 @@ class RunPage(QWidget):
         if not block.isValid():
             self.actions.setExtraSelections([])
             self._active_action_index = 0
-            self.current_action.setText("—")
+            self.current_action.setText("No active action")
             return
         selection = QTextEdit.ExtraSelection()
-        # Amber band: visible on the dark console in both themes.
-        selection.format.setBackground(QColor(242, 166, 64, 110))
-        selection.format.setForeground(QColor(255, 255, 255))
+        selection.format.setBackground(self.HIGHLIGHT)
         selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
         cursor = QTextCursor(block)
         selection.cursor = cursor
@@ -581,9 +672,8 @@ class RunPage(QWidget):
         raw = block.text().strip()
         parts = raw.split("  ", 1)
         summary = parts[1].strip() if len(parts) == 2 and parts[0].isdigit() else raw
-        total = self._total_actions()
-        self.current_action.setText(summary or "—")
-        self.step_count.setText(f"{index} / {total}")
+        self.current_action.setText(summary or "No active action")
+        self._set_counts(index, self._total_actions())
 
     def clear_highlight(self) -> None:
         self.actions.setExtraSelections([])
@@ -601,7 +691,7 @@ class RunPage(QWidget):
         from ..domain import ActionBuilder
         if not self.window.queue_steps:
             self.actions.clear()
-            self.step_count.setText("0 / 0")
+            self._set_counts(0, 0)
             return
         actions = ActionBuilder().build(QueuePlan(tuple(self.window.queue_steps), self.window.homing))
         self.actions.setPlainText("\n".join(self.window._format_action(i, a) for i, a in enumerate(actions, 1)))
@@ -633,8 +723,8 @@ class RunPage(QWidget):
             if self.isVisible() and not self._elapsed_timer.isActive():
                 self._elapsed_timer.start()
             self._update_elapsed()
-            set_status_pill(self.mode_pill, "SIMULATED", "simulated")
-            self.step_count.setText(f"{self._active_action_index} / {total}")
+            set_status_pill(self.mode_pill, "Simulated", "simulated")
+            self._set_counts(self._active_action_index, total)
         else:
             if self._elapsed_timer.isActive():
                 self._elapsed_timer.stop()
@@ -644,51 +734,46 @@ class RunPage(QWidget):
             self.elapsed.setText(_format_elapsed(self._elapsed_seconds))
             if state == "Idle":
                 self.current_action.setText("No active action")
-                self.step_count.setText(f"0 / {total}")
+                self._set_counts(0, total)
                 if self.window.queue_steps:
-                    set_status_pill(self.mode_pill, "SIMULATED", "simulated")
+                    set_status_pill(self.mode_pill, "Simulated", "simulated")
                 else:
-                    set_status_pill(self.mode_pill, "NO DATA", "none")
+                    set_status_pill(self.mode_pill, "No data", "none")
             elif state == "Completed":
                 self.current_action.setText("All actions completed")
-                self.step_count.setText(f"{total} / {total}")
-                set_status_pill(self.mode_pill, "SIMULATED", "simulated")
+                self._set_counts(total, total)
+                set_status_pill(self.mode_pill, "Simulated", "simulated")
             else:
-                self.step_count.setText(f"{self._active_action_index} / {total}")
-                set_status_pill(self.mode_pill, "SIMULATED", "simulated")
+                self._set_counts(self._active_action_index, total)
+                set_status_pill(self.mode_pill, "Simulated", "simulated")
 
 
 class PlotsPage(QWidget):
+    PLOT_LIMIT = 400
+
     def __init__(self, window: "MainWindow") -> None:
         super().__init__()
         self.window = window
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
-        _heading(root, "Measurement plots", "Sample readings only: simulated XYZ and intensity in arbitrary units (a.u.); inclination and declination in degrees (°).")
-
-        controls = QHBoxLayout()
-        controls.setSpacing(8)
-        inst_lbl = QLabel("Instrument")
-        inst_lbl.setObjectName("fieldLabel")
-        sample_lbl = QLabel("Sample")
-        sample_lbl.setObjectName("fieldLabel")
+        self.header = PageHeader("Plots", "Sample readings. XYZ and intensity in a.u.; inclination and declination in degrees.")
+        self.header.subtitle.setToolTip("a.u. = arbitrary units")
         self.instrument = QComboBox()
         self.instrument.addItems(["SQUID", "MS"])
+        self.instrument.setToolTip("Instrument whose readings are plotted")
         self.sample_filter = QComboBox()
         self.sample_filter.addItem("All samples", None)
-        self.status_pill = status_pill("NO DATA", "none")
-        self.count_label = QLabel("0 readings shown")
-        self.count_label.setObjectName("monoValue")
-        controls.addWidget(inst_lbl)
-        controls.addWidget(self.instrument)
-        controls.addSpacing(6)
-        controls.addWidget(sample_lbl)
-        controls.addWidget(self.sample_filter)
-        controls.addStretch(1)
-        controls.addWidget(self.status_pill)
-        controls.addWidget(self.count_label)
-        root.addLayout(controls)
+        self.sample_filter.setMinimumWidth(140)
+        self.header.add_action(_field_label("Instrument"))
+        self.header.add_action(self.instrument)
+        self.header.actions.addSpacing(6)
+        self.header.add_action(_field_label("Sample"))
+        self.header.add_action(self.sample_filter)
+        self.status_pill = self.header.add_chip(status_pill("No data", "none"))
+        self.count_label = self.header.add_chip(chip("0 sample readings"))
+        self.count_label.setToolTip(f"The plots show at most the latest {self.PLOT_LIMIT} sample readings.")
+        root.addWidget(self.header)
 
         self.plots = MeasurementPlots()
         root.addWidget(self.plots, 1)
@@ -717,60 +802,64 @@ class PlotsPage(QWidget):
         ]
         self.plots.set_records(filtered)
         plotted = len(self.plots.records)
-        self.count_label.setText(f"{plotted} sample reading{'s' if plotted != 1 else ''} (latest 400)")
+        text = _plural(plotted, "sample reading")
+        if plotted >= self.PLOT_LIMIT:
+            text = f"Latest {self.PLOT_LIMIT} sample readings"
+        set_chip(self.count_label, text)
         if plotted > 0:
-            set_status_pill(self.status_pill, "SIMULATED", "simulated")
+            set_status_pill(self.status_pill, "Simulated", "simulated")
         else:
-            set_status_pill(self.status_pill, "NO DATA", "none")
+            set_status_pill(self.status_pill, "No data", "none")
 
 
 class InstrumentsPage(QWidget):
-    """Recovered instrument topology; scrolls so every table stays reachable."""
+    """Serial ports per subsystem; recovered LabVIEW values behind a view switch."""
 
     def __init__(self, window: "MainWindow") -> None:
         super().__init__()
         self.window = window
-        shell = QVBoxLayout(self)
-        shell.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        content = QWidget()
-        root = QVBoxLayout(content)
-        root.setContentsMargins(0, 0, 6, 0)
-        root.setSpacing(10)
-        shell.addWidget(scroll)
-        scroll.setWidget(content)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
 
-        _heading(root, "Instruments", "Recovered serial topology with intentionally unassigned physical ports.")
-        warning = QFrame()
-        warning.setObjectName("safetyCard")
-        warning_layout = QVBoxLayout(warning)
-        warning_layout.setContentsMargins(18, 14, 18, 14)
-        warning_layout.setSpacing(4)
-        title = QLabel("HARDWARE COMMISSIONING LOCK")
-        title.setObjectName("safetyTitle")
-        copy = QLabel("Real I/O is disabled until exact ports, framing, calibration, limits, interlocks, and expected replies are independently verified. Simulation never opens a serial port.")
-        copy.setWordWrap(True)
-        warning_layout.addWidget(title)
-        warning_layout.addWidget(copy)
-        root.addWidget(warning)
+        self.header = PageHeader("Instruments", "Serial port and framing for each subsystem.")
+        self.view = SegmentedControl([
+            ("current", "Current ports"),
+            ("labview", "LabVIEW defaults"),
+            ("errors", "Error codes"),
+        ])
+        self.view.on_change(self._show_view)
+        self.header.add_action(self.view)
+        root.addWidget(self.header)
 
+        self.lock_notice = notice(
+            "Hardware commissioning lock: real I/O stays disabled until ports, framing, calibration, "
+            "limits, interlocks and expected replies are independently verified. "
+            "Simulation never opens a serial port.",
+            "warning",
+        )
+        root.addWidget(self.lock_notice)
+
+        self.stack = QStackedWidget()
+        root.addWidget(self.stack, 1)
+
+        # Current ports: the configuration the app actually uses.
         self.table = QTableWidget(len(Subsystem), 6)
-        self.table.setHorizontalHeaderLabels(["Subsystem", "Port", "Baud (bps)", "Data bits", "Parity", "Terminator"])
+        self.table.setHorizontalHeaderLabels(
+            ["Subsystem", "Port", "Baud rate", "Format", "Command sent as", "Reply ends with"]
+        )
         configure_table(self.table, row_height=34, stretch=True)
-        self.table.setMinimumHeight(len(Subsystem) * 34 + 42)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self._populate_active_table()
-        root.addWidget(self.table)
+        self.stack.addWidget(self._view_page(
+            self.table,
+            "Format is data bits, parity and stop bits; CR and LF are carriage return and line feed. "
+            "Ports are edited on the Commissioning page.",
+            fit=True,
+        ))
 
-        recovered = QLabel("Recovered LabVIEW defaults (historical software values - not commissioned)")
-        recovered.setObjectName("sectionTitle")
-        root.addWidget(recovered)
+        # Historical values recovered from the LabVIEW software, for reference.
         settings = LegacySettings()
-        self.recovered_table = QTableWidget(8, 4)
-        self.recovered_table.setHorizontalHeaderLabels(["Subsystem", "Recovered port", "Baud (bps)", "Recovered source"])
-        configure_table(self.recovered_table, row_height=32, stretch=True)
-        self.recovered_table.setMinimumHeight(8 * 32 + 42)
         rows = [
             ("ARM", settings.serial.arm_port, settings.serial.baudrate, "Initializer2.vi diagram constant"),
             ("SQUID", "COM1-COM4 set", settings.serial.baudrate, "Initializer2.vi diagram constants"),
@@ -779,68 +868,181 @@ class InstrumentsPage(QWidget):
             ("IRM", "COM1-COM4 set", settings.serial.baudrate, "Initializer2.vi diagram constants"),
             ("FURNACE", "COM1-COM4 set", settings.serial.baudrate, "Initializer2.vi diagram constants"),
             ("TRACK", "COM1-COM4 set", settings.serial.baudrate, "Initializer2.vi diagram constants"),
-            ("all", "0=COM1 ... 8=COM9", "setup help text", "Full Initialize System.vi help text"),
+            ("All", "0=COM1 ... 8=COM9", "Setup help text", "Full Initialize System.vi help text"),
         ]
+        self.recovered_table = QTableWidget(len(rows), 4)
+        self.recovered_table.setHorizontalHeaderLabels(["Subsystem", "Recovered port", "Baud rate", "Source"])
+        configure_table(self.recovered_table, row_height=32, stretch=True)
+        self.recovered_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         for row, values in enumerate(rows):
             self.recovered_table.setItem(row, 0, QTableWidgetItem(str(values[0])))
             self.recovered_table.setItem(row, 1, mono_table_item(str(values[1])))
             self.recovered_table.setItem(row, 2, mono_table_item(str(values[2]), align_right=isinstance(values[2], int)))
             self.recovered_table.setItem(row, 3, QTableWidgetItem(str(values[3])))
-        root.addWidget(self.recovered_table)
+        self.stack.addWidget(self._view_page(
+            self.recovered_table,
+            "Historical: defaults recovered from the original LabVIEW software. "
+            "They were never commissioned on this instrument and are shown for reference only.",
+            fit=True,
+        ))
 
-        errors_label = QLabel("Recovered legacy error catalog")
-        errors_label.setObjectName("sectionTitle")
-        root.addWidget(errors_label)
         catalog = LegacyErrorCatalog.all()
         self.errors_table = QTableWidget(len(catalog), 3)
         self.errors_table.setHorizontalHeaderLabels(["Code", "Subsystem", "Description"])
         configure_table(self.errors_table, row_height=32, stretch=True)
         self.errors_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.errors_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.errors_table.setMinimumHeight(200)
-        self.errors_table.setMaximumHeight(300)
         for row, entry in enumerate(catalog):
             self.errors_table.setItem(row, 0, mono_table_item(str(entry.code), align_right=True))
             self.errors_table.setItem(row, 1, QTableWidgetItem(entry.subsystem.value))
             self.errors_table.setItem(row, 2, QTableWidgetItem(entry.short))
-        root.addWidget(self.errors_table)
-        root.addStretch()
+        self.stack.addWidget(self._view_page(
+            self.errors_table,
+            "Historical: error codes recovered from the LabVIEW software, kept to read old logs.",
+        ))
+
+    @staticmethod
+    def _view_page(table: QTableWidget, note: str, *, fit: bool = False) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        caption = QLabel(note)
+        caption.setObjectName("mutedNote")
+        caption.setWordWrap(True)
+        layout.addWidget(caption)
+        if fit:
+            # Short tables end after their last row instead of leaving an empty box.
+            rows = table.rowCount() * table.verticalHeader().defaultSectionSize()
+            # The styled header is ~34 px; its sizeHint before polish is smaller.
+            header_height = max(table.horizontalHeader().sizeHint().height(), 36)
+            table.setFixedHeight(rows + header_height + 6)
+            layout.addWidget(table)
+            layout.addStretch(1)
+        else:
+            layout.addWidget(table, 1)
+        return page
+
+    def _show_view(self, key: str) -> None:
+        index = {"current": 0, "labview": 1, "errors": 2}.get(key, 0)
+        self.stack.setCurrentIndex(index)
 
     def _populate_active_table(self) -> None:
         for row, subsystem in enumerate(Subsystem):
             profile = self.window.config.instruments.profile(subsystem)
+            framing = f"{profile.bytesize}{profile.parity.upper()}{profile.stopbits:g}"
+            parity = _PARITY_NAMES.get(profile.parity.upper(), profile.parity)
+            framing_parts = [_terminator_text(profile.write_prefix)] if profile.write_prefix else []
+            framing_parts += ["command", _terminator_text(profile.write_terminator)] if profile.write_terminator \
+                else ["command"]
+            command_end = " + ".join(framing_parts)
             self.table.setItem(row, 0, QTableWidgetItem(subsystem.value))
-            self.table.setItem(row, 1, mono_table_item(profile.port or "UNASSIGNED"))
+            self.table.setItem(row, 1, mono_table_item(profile.port or "Not assigned"))
             self.table.setItem(row, 2, mono_table_item(str(profile.baudrate), align_right=True))
-            self.table.setItem(row, 3, mono_table_item(str(profile.bytesize), align_right=True))
-            self.table.setItem(row, 4, mono_table_item(str(profile.parity)))
-            self.table.setItem(row, 5, mono_table_item(repr(profile.write_terminator)))
+            framing_item = mono_table_item(framing)
+            framing_item.setToolTip(f"{profile.bytesize} data bits, parity {parity.lower()}, {profile.stopbits:g} stop bit(s)")
+            self.table.setItem(row, 3, framing_item)
+            self.table.setItem(row, 4, QTableWidgetItem(command_end))
+            self.table.setItem(row, 5, QTableWidgetItem(_terminator_text(profile.read_terminator)))
 
     def refresh(self) -> None:
         self._populate_active_table()
 
 
 class LogsPage(QWidget):
+    MAX_ROWS = 500
+
     def __init__(self, window: "MainWindow") -> None:
         super().__init__()
         self.window = window
+        self._last_event: str | None = None
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
-        _heading(root, "Diagnostics", "Operator-visible events are mirrored to rotating structured JSON logs.")
-        bar = QHBoxLayout()
-        self.count_label = QLabel("0 events")
-        self.count_label.setObjectName("monoValue")
-        bar.addWidget(self.count_label)
-        bar.addStretch(1)
-        root.addLayout(bar)
-        self.text = QPlainTextEdit()
-        self.text.setReadOnly(True)
-        self.text.setProperty("console", True)
-        self.text.setPlaceholderText("No diagnostic events recorded yet. Activity and errors are mirrored to rotating JSON logs.")
+        self.header = PageHeader("Logs", "Events from this session. Every event is also kept in rotating JSON log files.")
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Filter events")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.setMinimumWidth(200)
+        self.filter.textChanged.connect(self._apply_filter)
+        self.copy_button = button("Copy", "secondary", tooltip="Copy the selected events, or all shown events")
+        self.copy_button.clicked.connect(self.copy_visible)
+        self.clear_button = button("Clear view", "tertiary", tooltip="Hide the events shown so far; the log files keep them")
+        self.clear_button.clicked.connect(self.clear_view)
+        self.header.add_action(self.filter)
+        self.header.add_action(self.copy_button)
+        self.header.add_action(self.clear_button)
+        self.count_label = self.header.add_chip(chip("0 events"))
+        root.addWidget(self.header)
+
+        self.text = QListWidget()
+        self.text.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.text.setUniformItemSizes(True)
+        self.text.setWordWrap(False)
+        self.text.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.empty = QLabel("No events recorded yet. Activity and errors are also written to rotating JSON logs.")
+        self.empty.setObjectName("mutedNote")
+        self.empty.setWordWrap(True)
+        root.addWidget(self.empty)
         root.addWidget(self.text, 1)
 
+    def _matches(self, line: str) -> bool:
+        needle = self.filter.text().strip().lower()
+        return not needle or needle in line.lower()
+
+    def _apply_filter(self, *_args) -> None:
+        for row in range(self.text.count()):
+            item = self.text.item(row)
+            item.setHidden(not self._matches(item.text()))
+
+    def _new_events(self) -> list[str] | None:
+        """Events added since the last refresh, or None when a full rebuild is needed."""
+        events = self.window.events
+        if self._last_event is None:
+            return None
+        for index in range(len(events) - 1, -1, -1):
+            # Identity, not equality: two events can carry identical text.
+            if events[index] is self._last_event:
+                return events[index + 1:]
+        return None
+
     def refresh(self) -> None:
-        count = len(self.window.events)
-        self.count_label.setText(f"{count} event{'s' if count != 1 else ''}")
-        self.text.setPlainText("\n".join(self.window.events))
+        events = self.window.events
+        count = len(events)
+        set_chip(self.count_label, _plural(count, "event"))
+        new = self._new_events()
+        at_bottom = self.text.verticalScrollBar().value() >= self.text.verticalScrollBar().maximum() - 2
+        if new is None:
+            self.text.clear()
+            new = events
+        for line in new:
+            item = QListWidgetItem(line)
+            self.text.addItem(item)
+            if not self._matches(line):
+                item.setHidden(True)  # only takes effect once the item is in the list
+        overflow = self.text.count() - self.MAX_ROWS
+        for _ in range(max(0, overflow)):
+            self.text.takeItem(0)
+        if events:
+            self._last_event = events[-1]
+        self.empty.setVisible(self.text.count() == 0)
+        self.text.setVisible(self.text.count() > 0)
+        if new and at_bottom:
+            self.text.scrollToBottom()
+
+    def clear_view(self) -> None:
+        """Clear the list only; the in-memory events and log files are untouched."""
+        self.text.clear()
+        if self.window.events:
+            self._last_event = self.window.events[-1]
+        self.empty.setText("View cleared. New events will appear here.")
+        self.empty.setVisible(True)
+        self.text.setVisible(False)
+
+    def copy_visible(self) -> None:
+        selected = [item for item in self.text.selectedItems() if not item.isHidden()]
+        if selected:
+            rows = sorted(selected, key=self.text.row)
+        else:
+            rows = [self.text.item(i) for i in range(self.text.count()) if not self.text.item(i).isHidden()]
+        QGuiApplication.clipboard().setText("\n".join(item.text() for item in rows))
