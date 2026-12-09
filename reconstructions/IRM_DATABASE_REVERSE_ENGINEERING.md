@@ -20,6 +20,42 @@ The write-side VIs (`assemble_and_write_DB`, `write_to_IRM_DB2`, `rem_prop_table
 connector labels survive in the HTML export. So the results table name and its
 column names are unverified, and the numeric Meas Code mapping is unknown.
 
+## Live check: the irm_dbview views (2026-12-09)
+
+A read-only account (`SELECT, SHOW VIEW` on `irm_dbview` only) on the IRM
+development MySQL 8.0 server was used to read the schema. Connection details
+live in the local `irmdb` ODBC data source and are not recorded here.
+
+- `lower_case_table_names = 1`: LabVIEW's `IRM_Specimens` and the view
+  `irm_specimens` are the same table.
+- `irm_users`: the login column is `IRM_user` (LabVIEW selected `user`). The
+  app now matches the column by name, so both schemas work.
+- `irm_specimens`: Key, Specimen_ID, Specimen_owner, Specimen_description,
+  Specimen_azimuth, Specimen_plunge, Specimen_volume, `Specimen_mass[g]`,
+  Expedition, Locality, Site, Sample, Z_coordinate, Batch_ID,
+  synthetic_material, mineral, `Specimen_length[cm]`, `Specimen_area[cm2]`,
+  IGSN, IGSN_parent. No site azimuth/plunge columns (site orientation is in
+  `irm_sites`: dip, dip_azimuth). All rows convert to queue samples; two have a
+  non-positive mass, which the app leaves unset with a note.
+- `irm_instruments`: code 27 is `IRM_U-channel_magnetometer` (this instrument),
+  28 is `IRM_Core_pulse_magnetizer`.
+- `irm_remanence_codes`: 1 NRM_demag(T,Hac), 2 ARMaq(Hac), 3 ARMaq(Hdc),
+  4 ARMaq(decay_rate), 5 ARMdemag(T,Hac), 6 pARM, 7 IRMaq(Hdc),
+  8 IRMdemag(T,Hac), 9 IRMback(Hdc), 10 TRMaq(Hdc), ... 18 Other.
+- `irm_remanence_measurements` is almost certainly the table
+  `write_to_IRM_DB2.vi` filled: most of its rows have `Instrument_code` 27, and
+  its columns map one-to-one onto the `rem_prop_table.vi` cluster:
+  Specimen_owner (SpecOwner), Specimen_ID, Date, Time, `Mx[Am2]`, `My[Am2]`,
+  `Mz[Am2]`, `M_N[Am2]`, `M_E[Am2]`, `M_V[Am2]`, `moment[Am2]`, Dec, Inc,
+  Drift_ratio, N_measurements, `measurement_position[cm]`, `run#` /
+  run_number, Comment, Instrument_code (integer, not text), J by type
+  (`Jnrm[Am2/kg]`, `Jnrm[A/m]`, `Jarm[...]`, `Jirm[...]`, ...),
+  `normalizing_mass[g]` / `normalizing_area[cm2]`, `AFmax[mT]` / `Tmax[C]`,
+  `core_offset[cm]`, Measurement_code, plus tray_date / tray_time.
+  The app's write path still uses the LabVIEW cluster labels and the
+  `rem_prop` table name, so it must be re-mapped to these columns before
+  writing is turned on. The development account cannot write.
+
 ## In the app
 
 - `long_core_gui/infrastructure/irm_database.py`: the two recovered queries

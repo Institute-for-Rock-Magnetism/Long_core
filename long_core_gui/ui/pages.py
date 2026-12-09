@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import time
 from typing import TYPE_CHECKING, Callable
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QTextCursor, QTextFormat
+from PySide6.QtCore import QEvent, QItemSelectionModel, QStringListModel, Qt, QTimer
+from PySide6.QtGui import QBrush, QColor, QFont, QGuiApplication, QTextCursor, QTextFormat
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTextEdit,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QComboBox, QCompleter, QDialog, QDoubleSpinBox, QFileDialog,
+    QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
 from ..domain import (
@@ -22,11 +23,29 @@ from ..domain import (
 )
 from ..infrastructure import Subsystem
 from ..infrastructure.error_codes import LegacyErrorCatalog
+from ..infrastructure.irm_database import Specimen
 from ..infrastructure.legacy_settings import LegacySettings
-from .plot_widget import MeasurementPlots
+from ..services.irm_database import fill_from_specimen, specimen_matches, specimen_to_sample
+from .database_session import (
+    LIVE,
+    SIMULATED,
+    format_length,
+    format_mass,
+    format_orientation,
+    format_sample_tooltip,
+    format_specimen_tooltip,
+    format_volume,
+    sample_issues,
+    specimen_field_warning,
+    specimen_issues,
+)
+from .dock_layout import LAYOUT_VERSION, DockArea, settings_for
+from .icons import small_icon
 from .recipe_dialog import RecipeDialog
+from .theme import palette_for, style_token
 from .twin.compact import RunTwinPanel
 from .widgets import (
+    DockPanelBody,
     MetricCard,
     PageHeader,
     SegmentedControl,
@@ -36,6 +55,8 @@ from .widgets import (
     configure_table,
     mono_table_item,
     notice,
+    panels_button,
+    polish_dock_tabs,
     set_chip,
     set_dynamic_property,
     set_status_pill,
@@ -94,6 +115,72 @@ def _format_step_value(step: QueueStep) -> str:
     unit = _treatment_unit(step.treatment_type)
     formatted = f"{value:g}"
     return f"{formatted} {unit}" if unit else formatted
+
+
+def _format_treatment_short(treatment: TreatmentType, value: float | None, pause_seconds: float | None = None) -> str:
+    if treatment is TreatmentType.NONE:
+        return ""
+    if treatment is TreatmentType.PAUSE:
+        secs = pause_seconds if pause_seconds is not None else (value or 0.0)
+        return f"Pause {secs:g} s"
+    val = 0.0 if value is None else value
+    short_names = {
+        TreatmentType.DEGAUSS_XYZ: "AF XYZ",
+        TreatmentType.DEGAUSS_XY: "AF XY",
+        TreatmentType.DEGAUSS_Z: "AF Z",
+        TreatmentType.DEGAUSS_ARM_AXIAL: "AF+ARM axial",
+        TreatmentType.DEGAUSS_ARM_TRANSVERSE: "AF+ARM trans.",
+        TreatmentType.ARM_AXIAL: "ARM axial",
+        TreatmentType.ARM_TRANSVERSE: "ARM trans.",
+        TreatmentType.IRM: "IRM",
+        TreatmentType.FURNACE: "Furnace",
+    }
+    name = short_names.get(treatment, treatment.value)
+    unit = _treatment_unit(treatment)
+    return f"{name} {val:g} {unit}".strip()
+
+
+def _format_positions_compact(positions: tuple[float, ...]) -> str:
+    if not positions:
+        return "discrete"
+    if len(positions) == 1:
+        return f"discrete {positions[0]:g} mm"
+    if len(positions) <= 3:
+        joined = ", ".join(f"{p:g}" for p in positions)
+        return f"discrete {joined} mm"
+    return f"discrete {min(positions):g}–{max(positions):g} mm ({len(positions)} pos)"
+
+
+def _format_step_compact(step: QueueStep) -> str:
+    """Compact single-line summary of a queue row's measurement and treatment."""
+    parts: list[str] = []
+    if step.measurement_type is MeasurementType.MAGNETIC_MOMENT:
+        m_label = "Moment"
+    elif step.measurement_type is MeasurementType.MAGNETIC_SUSCEPTIBILITY:
+        m_label = "Susceptibility"
+    else:
+        m_label = ""
+    if m_label:
+        if step.measurement_mode is MeasurementMode.DISCRETE and step.discrete is not None:
+            parts.append(f"{m_label}, {_format_positions_compact(step.discrete.positions_mm)}")
+        elif step.measurement_mode is MeasurementMode.CONTINUOUS:
+            parts.append(f"{m_label}, continuous")
+        else:
+            parts.append(m_label)
+    treat = _format_treatment_short(step.treatment_type, step.treatment_value, step.pause_seconds)
+    if treat:
+        if m_label:
+            suffix = "before" if step.treatment_order is TreatmentOrder.BEFORE_MEASUREMENT else "after"
+            parts.append(f"{treat} ({suffix})")
+        else:
+            parts.append(treat)
+    return ", ".join(parts) if parts else "No action"
+
+
+def _set_status_line(label: QLabel, text: str, level: str = "neutral") -> None:
+    if label.text() != text:
+        label.setText(text)
+    set_dynamic_property(label, "level", level)
 
 
 _TERMINATOR_NAMES = {"\r": "CR", "\n": "LF"}
@@ -238,26 +325,260 @@ class OverviewPage(QWidget):
 
 
 class QueuePage(QWidget):
+    """Queue preparation: pick specimens from the database, configure steps, review queue."""
+
+    SPECIMEN_COLUMNS = ("Specimen", "Description", "Batch", "Length", "Mass", "Az / Pl")
+    QUEUE_COLUMNS = ("#", "Sample", "Source", "Owner", "Step")
+    COMPACT_WINDOW_WIDTH = 1240
+    COMPACT_WINDOW_HEIGHT = 780
+
     def __init__(self, window: "MainWindow") -> None:
         super().__init__()
         self.window = window
+        self.session = window.database_session
+        self.shown: list[Specimen] = []
+        self._compact_docks: bool | None = None
+        self._custom_layout = False
+        self._last_action_status: tuple[str, str] | None = None
+        self._detail_mode: str = "none"  # "specimen" | "queue" | "manual" | "none"
+        self._detail_specimen: Specimen | None = None
+        self._detail_sample: SampleMetadata | None = None
+        self._user_completer_model = QStringListModel(self)
+
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(12)
-        self.header = PageHeader("Queue", "Add samples and treatment steps, then check the order before a run.")
+        root.setSpacing(8)
+
+        # ---- Header + Database strip ---------------------------------------
+        self.header = PageHeader(
+            "Queue",
+            "Pick specimens from the database, set step defaults, and review the queue.",
+        )
+        self.db_source = QComboBox()
+        self.db_source.addItem("Practice database", SIMULATED)
+        self.db_source.addItem("IRM database", LIVE)
+        self.db_source.setToolTip("Practice database: built-in SQLite stand-in. IRM database: lab database over ODBC.")
+        self.db_source.currentIndexChanged.connect(self._on_source_changed)
+
+        self.user_label = _field_label("User")
+        self.user_picker = QComboBox()
+        self.user_picker.setEditable(True)
+        self.user_picker.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.user_picker.setMinimumWidth(145)
+        self.user_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.user_picker.setMinimumContentsLength(10)
+        if self.user_picker.lineEdit() is not None:
+            self.user_picker.lineEdit().setPlaceholderText("Find a user...")
+            self.user_picker.lineEdit().returnPressed.connect(self._commit_user_text)
+        completer = QCompleter(self._user_completer_model, self.user_picker)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        completer.activated.connect(self.choose_user)
+        self.user_picker.setCompleter(completer)
+        self.user_picker.activated.connect(self._on_user_activated)
+
+        self.connect_button = button("Connect", "secondary")
+        self.connect_button.clicked.connect(self.connect_database)
+        self.disconnect_button = button("Disconnect", "tertiary")
+        self.disconnect_button.clicked.connect(self.disconnect_database)
+        self.database_settings_button = button(
+            "Database...",
+            "tertiary",
+            tooltip="Open the Database page for connection settings, logging results and history",
+        )
+        self.database_settings_button.clicked.connect(lambda: self.window.show_page("Database"))
+
+        # ---- Dockable panels -----------------------------------------------
+        ui_settings = settings_for(window)
+        has_saved_layout = ui_settings is not None and ui_settings.value("layouts/queue/state") is not None
+        self.dock_area = DockArea("queue", ui_settings, self)
+        self.samples_panel = self._build_samples_panel()
+        self.steps_panel = self._build_steps_panel()
+        self.review_panel = self._build_review_panel()
+        self.detail_panel = self._build_detail_panel()
+
+        self.dock_area.add_panel("samples", "1 Samples", self.samples_panel, area="top")
+        self.dock_area.add_panel("steps", "2 Steps", self.steps_panel, area="top")
+        self.dock_area.add_panel("review", "3 Review", self.review_panel, area="top")
+        self.dock_area.add_panel("details", "Sample details", self.detail_panel, area="top")
+        self.dock_area.split("samples", "review", "vertical")
+        self.dock_area.split("samples", "steps", "horizontal")
+        self.dock_area.split("steps", "details", "vertical")
+        self.dock_area.set_sizes(["samples", "steps"], [715, 445], "horizontal")
+        self.dock_area.set_sizes(["samples", "review"], [466, 254], "vertical")
+        self.dock_area.set_sizes(["steps", "details"], [262, 196], "vertical")
+        self._wide_state = self.dock_area.saveState(LAYOUT_VERSION)
+        self.dock_area.finish()
+
+        self._custom_layout = has_saved_layout
+        self.dock_area.tabifiedDockWidgetActivated.connect(lambda _dock: polish_dock_tabs(self.dock_area))
+        for dock in self.dock_area.panels.values():
+            dock.dockLocationChanged.connect(self._mark_custom_layout)
+            dock.topLevelChanged.connect(self._mark_custom_layout)
+            dock.toggleViewAction().triggered.connect(self._mark_custom_layout)
+
+        self.panels_button = panels_button(self.dock_area)
+        # The queue is set up here, so the run starts here too; the window then
+        # switches to the Run page to watch it live.
+        self.start_run_button = button(
+            "Start run", "primary", tooltip="Start the queue in simulation and watch it live on the Run page",
+        )
+        self.start_run_button.clicked.connect(self.window.start_run)
+        for control in (
+            self.db_source,
+            self.user_label,
+            self.user_picker,
+            self.disconnect_button,
+            self.connect_button,
+            self.database_settings_button,
+            self.panels_button,
+            self.start_run_button,
+        ):
+            self.header.add_action(control)
+
+        self.db_chip = self.header.add_chip(chip("Not connected"))
+        self.user_chip = self.header.add_chip(chip("No user chosen"))
+        self.specimen_count_chip = self.header.add_chip(chip("0 specimens"))
         self.steps_chip = self.header.add_chip(chip("0 steps"))
         self.samples_chip = self.header.add_chip(chip("0 samples"))
         root.addWidget(self.header)
+        root.addWidget(self.dock_area, 1)
 
-        form_panel = WorkPanel("Add a step")
-        form = QGridLayout()
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(4)
-        for column in range(4):
-            form.setColumnStretch(column, 1)
+        # ---- Wiring --------------------------------------------------------
+        self.mode.currentTextChanged.connect(self.update_fields)
+        self.measurement.currentTextChanged.connect(self.update_fields)
+        self.treatment.currentTextChanged.connect(self.update_fields)
+        self.order.currentTextChanged.connect(self._update_step_preview)
+        self.positions.textChanged.connect(self._update_step_preview)
+        self.value.valueChanged.connect(self._update_step_preview)
+
+        self.session.changed.connect(self._on_session_changed)
+        self.session.connection_changed.connect(self._on_connection_changed)
+        self.session.users_changed.connect(self._sync_users)
+        self.session.specimens_changed.connect(self._on_specimens_changed)
+
+        self.update_fields()
+        self._sync_users()
+        self._sync_batches()
+        self._fill_specimens()
+        self._update_manual_match()
+        self._update_detail_pane()
+
+        tab_chain = [
+            self.user_picker, self.specimen_filter, self.batch, self.specimen_table,
+            self.select_all_button, self.add_specimens_button,
+            self.sample_id, self.add_button,
+            self.measurement, self.mode, self.positions,
+            self.treatment, self.order, self.value,
+            *self._toolbar_buttons.values(), self.table,
+        ]
+        for first, second in zip(tab_chain, tab_chain[1:]):
+            self.setTabOrder(first, second)
+
+    # -------------------------------------------------------------- builders
+
+    def _build_samples_panel(self) -> DockPanelBody:
+        panel = DockPanelBody(margins=6, spacing=5)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+        self.sample_source = SegmentedControl(
+            [("database", "From database"), ("manual", "Type an ID")],
+            "database",
+        )
+        self.sample_source.on_change(self._show_sample_source)
+        self.selection_chip = chip("0 selected of 0 shown")
+        top_row.addWidget(self.sample_source)
+        top_row.addStretch(1)
+        top_row.addWidget(self.selection_chip)
+        panel.body.addLayout(top_row)
+
+        self.sample_views = QStackedWidget()
+
+        # Page 0: From database
+        db_page = QWidget()
+        db_layout = QVBoxLayout(db_page)
+        db_layout.setContentsMargins(0, 0, 0, 0)
+        db_layout.setSpacing(6)
+
+        filters = QHBoxLayout()
+        filters.setSpacing(6)
+        self.specimen_filter = QLineEdit()
+        self.specimen_filter.setPlaceholderText("Search specimen ID or description")
+        self.specimen_filter.setClearButtonEnabled(True)
+        self.specimen_filter.textChanged.connect(self._fill_specimens)
+        self.batch = QComboBox()
+        self.batch.setMinimumWidth(125)
+        self.batch.addItem("All batches", "")
+        self.batch.currentIndexChanged.connect(self._fill_specimens)
+        filters.addWidget(self.specimen_filter, 1)
+        filters.addWidget(self.batch)
+        db_layout.addLayout(filters)
+
+        self.specimen_table = QTableWidget(0, len(self.SPECIMEN_COLUMNS))
+        self.specimen_table.setHorizontalHeaderLabels(list(self.SPECIMEN_COLUMNS))
+        configure_table(
+            self.specimen_table,
+            row_height=24,
+            selection_mode=QAbstractItemView.SelectionMode.ExtendedSelection,
+            stretch=False,
+            empty_text="Not connected. Connect above to browse specimens, or switch to Type an ID.",
+        )
+        spec_header = self.specimen_table.horizontalHeader()
+        spec_header.setMinimumSectionSize(48)
+        spec_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        spec_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.specimen_table.setMinimumHeight(88)
+        self.specimen_table.itemSelectionChanged.connect(self._on_specimen_selection_changed)
+        self.specimen_table.doubleClicked.connect(self._on_specimen_double_clicked)
+        db_layout.addWidget(self.specimen_table, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(6)
+        self.db_status = QLabel("OFFLINE - Connect to load users and browse specimens.")
+        self.db_status.setObjectName("statusLine")
+        self.db_status.setWordWrap(True)
+        self.select_all_button = button("Select all shown", "tertiary")
+        self.select_all_button.clicked.connect(self.specimen_table.selectAll)
+        self.add_specimens_button = button("Add to queue", "primary")
+        self.add_specimens_button.clicked.connect(self.add_selected_to_queue)
+        footer.addWidget(self.db_status, 1)
+        footer.addWidget(self.select_all_button)
+        footer.addWidget(self.add_specimens_button)
+        db_layout.addLayout(footer)
+        self.sample_views.addWidget(db_page)
+
+        # Page 1: Type an ID
+        manual_page = QWidget()
+        manual_layout = QVBoxLayout(manual_page)
+        manual_layout.setContentsMargins(0, 4, 0, 0)
+        manual_layout.setSpacing(8)
+        manual_row = QHBoxLayout()
+        manual_row.setSpacing(8)
         self.sample_id = QLineEdit()
         self.sample_id.setPlaceholderText("e.g. CORE-01")
+        self.sample_id.textChanged.connect(self._update_manual_match)
+        self.sample_id.returnPressed.connect(self.add_step)
+        self.add_button = button("Add step", "primary")
+        self.add_button.clicked.connect(self.add_step)
+        manual_row.addWidget(_field_label("Sample ID"))
+        manual_row.addWidget(self.sample_id, 1)
+        manual_row.addWidget(self.add_button)
+        manual_layout.addLayout(manual_row)
+
+        self.manual_match_label = QLabel("Enter a sample or specimen ID to add with the current step settings.")
+        self.manual_match_label.setObjectName("statusLine")
+        self.manual_match_label.setWordWrap(True)
+        manual_layout.addWidget(self.manual_match_label)
+        manual_layout.addStretch(1)
+        self.sample_views.addWidget(manual_page)
+
+        panel.body.addWidget(self.sample_views, 1)
+        return panel
+
+    def _build_steps_panel(self) -> DockPanelBody:
+        panel = DockPanelBody(margins=8, spacing=6)
+
         self.measurement = QComboBox()
         self.measurement.addItems([item.value for item in MeasurementType])
         self.mode = QComboBox()
@@ -267,7 +588,6 @@ class QueuePage(QWidget):
         self.order = QComboBox()
         self.order.addItems([item.value for item in TreatmentOrder])
         for combo in (self.measurement, self.mode, self.treatment, self.order):
-            # Size from the column, not the longest entry, so the four columns stay even.
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(8)
         self.value = QDoubleSpinBox()
@@ -277,78 +597,532 @@ class QueuePage(QWidget):
         self.positions = QLineEdit("0, 10, 20")
         self.positions.setPlaceholderText("e.g. 0, 10, 20")
         self.positions.setToolTip("Discrete measurement positions in mm, separated by commas.")
-        self.add_button = button("Add step", "primary")
-        self.add_button.clicked.connect(self.add_step)
-        layout_rows = (
-            (("Sample ID", self.sample_id), ("Measurement", self.measurement),
-             ("Mode", self.mode), ("Positions (mm)", self.positions)),
-            (("Treatment", self.treatment), ("Treatment order", self.order),
-             ("Treatment value", self.value), ("", self.add_button)),
+
+        self._step_field_pairs: tuple[tuple[QLabel, QWidget], ...] = (
+            (_field_label("Measurement"), self.measurement),
+            (_field_label("Mode"), self.mode),
+            (_field_label("Positions (mm)"), self.positions),
+            (_field_label("Treatment"), self.treatment),
+            (_field_label("Treatment order"), self.order),
+            (_field_label("Treatment value"), self.value),
         )
-        for block, fields in enumerate(layout_rows):
-            for column, (label, control) in enumerate(fields):
-                caption = _field_label(label)
-                if block:
-                    caption.setContentsMargins(0, 8, 0, 0)
-                form.addWidget(caption, block * 2, column)
-                form.addWidget(control, block * 2 + 1, column)
-        form_panel.body.addLayout(form)
-        root.addWidget(form_panel)
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(4)
+
+        self._steps_grid = QGridLayout()
+        self._steps_grid.setContentsMargins(0, 0, 0, 0)
+        self._steps_grid.setHorizontalSpacing(10)
+        self._steps_grid.setVerticalSpacing(2)
+        for col in range(2):
+            self._steps_grid.setColumnStretch(col, 1)
+        for index, (label, widget) in enumerate(self._step_field_pairs):
+            block, col = divmod(index, 2)
+            label.setContentsMargins(0, 2 if block else 0, 0, 0)
+            self._steps_grid.addWidget(label, block * 2, col)
+            self._steps_grid.addWidget(widget, block * 2 + 1, col)
+        content_layout.addLayout(self._steps_grid)
+
+        self.step_preview = QLabel("")
+        self.step_preview.setObjectName("stepPreview")
+        self.step_preview.setWordWrap(True)
+        content_layout.addWidget(self.step_preview)
+        content_layout.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        panel.body.addWidget(scroll, 1)
+        return panel
+
+    def _build_review_panel(self) -> DockPanelBody:
+        panel = DockPanelBody(margins=6, spacing=5)
+        self._toolbar_buttons: dict[str, QPushButton] = {}
 
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(6)
-        self._toolbar_buttons: dict[str, QPushButton] = {}
-        # Keys are stable identifiers used by tests and wiring; labels are display text.
+        toolbar.setSpacing(4)
         for key, label, callback, kind, tip in (
+            (
+                "Apply step settings",
+                "Apply steps",
+                self.apply_step_settings_to_selected,
+                "secondary",
+                "Apply the current Step settings to selected queue rows while keeping each row's sample",
+            ),
             ("Edit recipe", "Edit", self.edit_selected, "secondary", "Edit the full recipe of the selected step"),
             ("Duplicate", "Duplicate", self.duplicate_selected, "secondary", "Insert a copy below the selected step"),
             ("Move up", "Move up", lambda: self.move_selected(-1), "secondary", ""),
             ("Move down", "Move down", lambda: self.move_selected(1), "secondary", ""),
             ("Remove selected", "Remove", self.remove_selected, "secondary", "Remove the selected steps"),
-            ("Clear", "Clear queue", self.clear, "dangerOutline", "Remove every step (asks first)"),
-            ("Import queue", "Import", self.import_plan, "secondary", "Load a queue from a JSON file"),
-            ("Export queue", "Export", self.export_plan, "secondary", "Save the queue to a JSON file"),
         ):
             control = button(label, kind, tooltip=tip)
+            control.setObjectName("compactButton")
             control.clicked.connect(callback)
             self._toolbar_buttons[key] = control
             toolbar.addWidget(control)
-            if key == "Remove selected":
-                toolbar.addSpacing(6)
-            elif key == "Clear":
-                toolbar.addStretch(1)
-        root.addLayout(toolbar)
 
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["#", "Sample", "Measurement", "Mode", "Treatment", "Order", "Value"])
+        toolbar.addStretch(1)
+        for key, label, callback, kind, tip in (
+            (
+                "Fill from database",
+                "Fill from database",
+                self.fill_queue_details,
+                "secondary",
+                "Copy orientation, mass, volume and length into queued steps whose sample ID matches the chosen user's specimens",
+            ),
+            ("Import queue", "Import", self.import_plan, "secondary", "Load a queue from a JSON file"),
+            ("Export queue", "Export", self.export_plan, "secondary", "Save the queue to a JSON file"),
+            ("Clear", "Clear queue", self.clear, "dangerOutline", "Remove every step (asks first)"),
+        ):
+            control = button(label, kind, tooltip=tip)
+            control.setObjectName("compactButton")
+            control.clicked.connect(callback)
+            self._toolbar_buttons[key] = control
+            toolbar.addWidget(control)
+        panel.body.addLayout(toolbar)
+
+        self.table = QTableWidget(0, len(self.QUEUE_COLUMNS))
+        self.table.setHorizontalHeaderLabels(list(self.QUEUE_COLUMNS))
         configure_table(
             self.table,
-            row_height=36,
+            row_height=24,
             selection_mode=QAbstractItemView.SelectionMode.ExtendedSelection,
-            stretch=True,
-            empty_text="No queue steps yet. Enter a sample ID above and click Add step, or import a JSON queue.",
+            stretch=False,
+            empty_text="No queue steps yet. Select specimens above and click Add to queue, or switch to Type an ID.",
         )
         header = self.table.horizontalHeader()
-        for column in (0, 2, 4, 5):
-            # Long enum names (measurement, treatment, order) get their full width.
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setMinimumHeight(150)
-        root.addWidget(self.table, 1)
-
+        for col in (0, 1, 2, 3):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.table.setMinimumHeight(88)
         self.table.doubleClicked.connect(self.edit_selected)
-        self.table.itemSelectionChanged.connect(self._update_toolbar_state)
-        self.mode.currentTextChanged.connect(self.update_fields)
-        self.measurement.currentTextChanged.connect(self.update_fields)
-        self.treatment.currentTextChanged.connect(self.update_fields)
-        self.update_fields()
+        self.table.itemSelectionChanged.connect(self._on_queue_selection_changed)
+        panel.body.addWidget(self.table, 1)
+        return panel
 
-        tab_chain = [
-            self.sample_id, self.measurement, self.mode, self.positions,
-            self.treatment, self.order, self.value, self.add_button,
-            *self._toolbar_buttons.values(), self.table,
-        ]
-        for first, second in zip(tab_chain, tab_chain[1:]):
-            self.setTabOrder(first, second)
+    def _build_detail_panel(self) -> DockPanelBody:
+        panel = DockPanelBody(margins=8, spacing=6)
+        panel.setMinimumWidth(220)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+        self.detail_context_chip = chip("No selection")
+        self.view_results_button = button("View results", "secondary")
+        self.view_results_button.setObjectName("compactButton")
+        self.view_results_button.clicked.connect(self.view_selected_results)
+        top_row.addWidget(self.detail_context_chip)
+        top_row.addStretch(1)
+        top_row.addWidget(self.view_results_button)
+        panel.body.addLayout(top_row)
+
+        self.detail_empty = QLabel("Select a specimen or queue row to inspect its database record.")
+        self.detail_empty.setObjectName("mutedNote")
+        self.detail_empty.setWordWrap(True)
+        panel.body.addWidget(self.detail_empty)
+
+        self.detail_content = QWidget()
+        content_layout = QVBoxLayout(self.detail_content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(5)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        self.detail_fields: dict[str, QLabel] = {}
+
+        def _add_pair(row: int, col_pair: int, key: str, title: str, *, span_full: bool = False) -> None:
+            k_label = QLabel(title)
+            k_label.setObjectName("detailKey")
+            v_label = QLabel("—")
+            v_label.setObjectName("detailValue")
+            v_label.setWordWrap(key == "description")
+            v_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            c0 = col_pair * 2
+            grid.addWidget(k_label, row, c0, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(v_label, row, c0 + 1, 1, 3 if span_full else 1, Qt.AlignmentFlag.AlignTop)
+            self.detail_fields[key] = v_label
+
+        _add_pair(0, 0, "id", "Specimen")
+        _add_pair(0, 1, "owner", "Owner")
+        _add_pair(1, 0, "batch", "Batch")
+        _add_pair(1, 1, "length", "Length")
+        _add_pair(2, 0, "mass", "Mass")
+        _add_pair(2, 1, "volume", "Volume")
+        _add_pair(3, 0, "orientation", "Az / Pl", span_full=True)
+        _add_pair(4, 0, "description", "Description", span_full=True)
+        content_layout.addLayout(grid)
+
+        self.detail_issues_box = QWidget()
+        self.detail_issues_layout = QVBoxLayout(self.detail_issues_box)
+        self.detail_issues_layout.setContentsMargins(0, 2, 0, 0)
+        self.detail_issues_layout.setSpacing(4)
+        content_layout.addWidget(self.detail_issues_box)
+        content_layout.addStretch(1)
+
+        self._detail_scroll = QScrollArea()
+        self._detail_scroll.setWidgetResizable(True)
+        self._detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._detail_scroll.setWidget(self.detail_content)
+        panel.body.addWidget(self._detail_scroll, 1)
+        self.detail_content.setVisible(False)
+        self._detail_scroll.setVisible(False)
+        return panel
+
+    # -------------------------------------------------------- responsiveness
+
+    def _mark_custom_layout(self, *_args) -> None:
+        self._custom_layout = True
+        polish_dock_tabs(self.dock_area)
+
+    def _is_compact_viewport(self) -> bool:
+        win = self.window
+        if win is not None and win.width() > 0 and win.height() > 0:
+            return win.width() < self.COMPACT_WINDOW_WIDTH or win.height() < self.COMPACT_WINDOW_HEIGHT
+        return self.width() < 980 or self.height() < 680
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._apply_default_arrangement(self._is_compact_viewport())
+        polish_dock_tabs(self.dock_area)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.isVisible():
+            self._apply_default_arrangement(self._is_compact_viewport())
+            polish_dock_tabs(self.dock_area)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.StyleChange:
+            self._fill_specimens(preserve_selection=True)
+            self._refresh_queue_table()
+
+    def _apply_default_arrangement(self, compact: bool) -> None:
+        if self._custom_layout or compact == self._compact_docks:
+            return
+        self._compact_docks = compact
+        docks = list(self.dock_area.panels.values())
+        for dock in docks:
+            dock.blockSignals(True)
+        try:
+            if compact:
+                self.dock_area.tabify("steps", "details")
+                self.dock_area.panels["steps"].raise_()
+                self.dock_area.set_sizes(["samples", "steps"], [465, 340], "horizontal")
+                self.dock_area.set_sizes(["samples", "review"], [310, 208], "vertical")
+            else:
+                self.dock_area.restoreState(self._wide_state, LAYOUT_VERSION)
+                self.dock_area.set_sizes(["samples", "steps"], [715, 445], "horizontal")
+                self.dock_area.set_sizes(["samples", "review"], [466, 254], "vertical")
+                self.dock_area.set_sizes(["steps", "details"], [262, 196], "vertical")
+        finally:
+            for dock in docks:
+                dock.blockSignals(False)
+        polish_dock_tabs(self.dock_area)
+
+    # ------------------------------------------------------- database strip
+
+    def _prompt_password(self, title: str, prompt: str) -> tuple[str, bool]:
+        return QInputDialog.getText(self, title, prompt, QLineEdit.EchoMode.Password)
+
+    def _on_source_changed(self) -> None:
+        source = self.db_source.currentData()
+        if source:
+            self.session.set_source(source)
+
+    def connect_database(self) -> None:
+        self._last_action_status = None
+        source = self.db_source.currentData() or SIMULATED
+        self.session.connect(source, password_prompt=self._prompt_password)
+
+    def disconnect_database(self) -> None:
+        self._last_action_status = None
+        self.session.disconnect()
+
+    def choose_user(self, name: str) -> None:
+        self._last_action_status = None
+        self.session.choose_user(name)
+
+    def _on_user_activated(self, index: int) -> None:
+        if index < 0:
+            return
+        name = self.user_picker.itemText(index).strip()
+        if name and name != self.session.user:
+            self.choose_user(name)
+
+    def _commit_user_text(self) -> None:
+        typed = self.user_picker.currentText().strip()
+        if not typed:
+            return
+        lowered = typed.casefold()
+        exact = next((u for u in self.session.users if u.casefold() == lowered), None)
+        if exact is None:
+            matches = [u for u in self.session.users if lowered in u.casefold()]
+            exact = matches[0] if len(matches) == 1 else None
+        if exact and exact != self.session.user:
+            self.choose_user(exact)
+
+    def _on_connection_changed(self, connected: bool) -> None:
+        self._last_action_status = None
+        if connected:
+            self.sample_source.set_value("database")
+            self._show_sample_source("database")
+        self._sync_users()
+        self._sync_batches()
+        self._fill_specimens()
+        self._update_manual_match()
+
+    def _on_session_changed(self) -> None:
+        self._sync_database_controls()
+        self._update_specimen_empty_state()
+        self._update_specimen_actions()
+        self._update_manual_match()
+        self._update_toolbar_state()
+
+    def _on_specimens_changed(self) -> None:
+        self._last_action_status = None
+        self._sync_users()
+        self._sync_batches()
+        self._fill_specimens()
+        self._update_manual_match()
+        self._update_detail_pane()
+
+    def _sync_users(self) -> None:
+        self.user_picker.blockSignals(True)
+        self.user_picker.clear()
+        self.user_picker.addItems(self.session.users)
+        self._user_completer_model.setStringList(self.session.users)
+        if self.session.user and self.session.user in self.session.users:
+            self.user_picker.setCurrentIndex(self.session.users.index(self.session.user))
+        else:
+            self.user_picker.setCurrentIndex(-1)
+            if self.user_picker.lineEdit() is not None:
+                self.user_picker.lineEdit().clear()
+        self.user_picker.blockSignals(False)
+        self._sync_database_controls()
+
+    def _sync_batches(self) -> None:
+        batches = self.session.batches()
+        self.batch.blockSignals(True)
+        self.batch.clear()
+        self.batch.addItem("All batches", "")
+        for name in batches:
+            self.batch.addItem(name, name)
+        self.batch.blockSignals(False)
+
+    def _sync_database_controls(self) -> None:
+        connected = self.session.connected
+        busy = self.session.busy
+        running = self.window.engine.active
+
+        self.db_source.blockSignals(True)
+        idx = self.db_source.findData(self.session.source)
+        if idx >= 0:
+            self.db_source.setCurrentIndex(idx)
+        self.db_source.blockSignals(False)
+        self.db_source.setVisible(not connected)
+        self.db_source.setEnabled(not connected and not busy and not running)
+
+        self.connect_button.setVisible(not connected)
+        self.connect_button.setEnabled(not busy and not running)
+        self.disconnect_button.setVisible(connected)
+        self.disconnect_button.setEnabled(not busy and not running)
+
+        self.user_label.setVisible(connected)
+        self.user_picker.setVisible(connected)
+        self.user_picker.setEnabled(connected and not busy and not running and bool(self.session.users))
+
+        chip_text, chip_tone = self.session.connection_chip_state()
+        set_chip(self.db_chip, chip_text, chip_tone)
+        set_chip(
+            self.user_chip,
+            f"User {self.session.user}" if self.session.user else "No user chosen",
+            "accent" if self.session.user else "neutral",
+        )
+        total = len(self.session.specimens)
+        set_chip(self.specimen_count_chip, _plural(total, "specimen"), "accent" if total else "neutral")
+
+        if self._last_action_status is not None and not busy:
+            text, level = self._last_action_status
+        else:
+            text, level = self.session.prefixed_status()
+        _set_status_line(self.db_status, text, level)
+
+    # ------------------------------------------------------- sample picking
+
+    def _show_sample_source(self, key: str) -> None:
+        is_db = key == "database"
+        self.sample_views.setCurrentIndex(0 if is_db else 1)
+        self.selection_chip.setVisible(is_db)
+        if not is_db:
+            self._update_manual_match()
+
+    def _update_specimen_empty_state(self) -> None:
+        overlay = getattr(self.specimen_table, "_empty_overlay", None)
+        if overlay is None:
+            return
+        if self.session.busy:
+            overlay.set_text("Loading specimens from the database...")
+        elif not self.session.connected:
+            overlay.set_text("Not connected to a database. Connect above to browse specimens, or switch to Type an ID.")
+        elif not self.session.user:
+            overlay.set_text("Choose a user above to load their specimens.")
+        elif not self.session.specimens:
+            overlay.set_text(f"No specimens are registered to {self.session.user}.")
+        else:
+            overlay.set_text("No specimens match this search or batch filter.")
+
+    def _fill_specimens(self, *, preserve_selection: bool = False) -> None:
+        selected_ids = {s.specimen_id for s in self._selected_specimens()} if preserve_selection else set()
+        batch = self.batch.currentData() or ""
+        self.shown = [s for s in self.session.specimens if specimen_matches(s, self.specimen_filter.text(), batch)]
+
+        table = self.specimen_table
+        table.blockSignals(True)
+        table.clearSelection()
+        table.setRowCount(len(self.shown))
+
+        pal = palette_for()
+        warn_fg = QBrush(QColor(style_token("warning")))
+        warn_bg = QBrush(QColor(pal.gold_bg))
+        italic_font = QFont("Consolas", 9)
+        italic_font.setItalic(True)
+
+        for row, specimen in enumerate(self.shown):
+            len_warn = specimen_field_warning("length_cm", specimen)
+            mass_warn = specimen_field_warning("mass_g", specimen)
+            orient_warn = specimen_field_warning("orientation", specimen)
+            cells = (
+                (specimen.specimen_id, False, ""),
+                (specimen.description, False, ""),
+                (specimen.batch_id, False, ""),
+                (format_length(specimen.length_cm), True, len_warn),
+                (format_mass(specimen.mass_g), True, mass_warn),
+                (format_orientation(specimen.azimuth_deg, specimen.plunge_deg), True, orient_warn),
+            )
+            for col, (text, is_mono, warn) in enumerate(cells):
+                item = mono_table_item(text, align_right=True) if is_mono else QTableWidgetItem(text)
+                item.setToolTip(format_specimen_tooltip(specimen, warn))
+                if warn:
+                    item.setForeground(warn_fg)
+                    item.setBackground(warn_bg)
+                    if "will not be copied" in warn:
+                        item.setFont(italic_font)
+                table.setItem(row, col, item)
+            if preserve_selection and specimen.specimen_id in selected_ids:
+                model = table.model()
+                if model is not None:
+                    table.selectionModel().select(
+                        model.index(row, 0),
+                        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                    )
+        table.blockSignals(False)
+        self._update_specimen_empty_state()
+        self._update_specimen_actions()
+
+    def _selected_specimens(self) -> list[Specimen]:
+        rows = sorted({index.row() for index in self.specimen_table.selectedIndexes()})
+        return [self.shown[row] for row in rows if row < len(self.shown)]
+
+    def _on_specimen_selection_changed(self) -> None:
+        self._update_specimen_actions()
+        selected = self._selected_specimens()
+        if selected:
+            self._detail_mode = "specimen"
+            self._detail_specimen = selected[-1]
+            self._detail_sample = None
+            self._update_detail_pane()
+
+    def _on_specimen_double_clicked(self, index) -> None:
+        row = index.row()
+        if 0 <= row < len(self.shown):
+            self._add_specimens([self.shown[row]])
+
+    def _update_specimen_actions(self) -> None:
+        selected = len(self._selected_specimens())
+        shown = len(self.shown)
+        running = self.window.engine.active
+        busy = self.session.busy
+        set_chip(
+            self.selection_chip,
+            f"{selected} selected of {shown} shown",
+            "accent" if selected else "neutral",
+        )
+        self.add_specimens_button.setText(f"Add {selected} to queue" if selected else "Add to queue")
+        self.add_specimens_button.setEnabled(bool(selected) and not running and not busy)
+        self.select_all_button.setEnabled(bool(shown) and not running and not busy)
+
+    def _add_specimens(self, specimens: list[Specimen]) -> None:
+        if self.window.engine.active or not specimens:
+            return
+        steps: list[QueueStep] = []
+        notes: list[str] = []
+        for specimen in specimens:
+            sample, warnings = specimen_to_sample(specimen)
+            notes.extend(f"{specimen.specimen_id}: {w}" for w in warnings)
+            try:
+                steps.append(self.step_for_sample(sample))
+            except (DomainValidationError, ValueError) as exc:
+                QMessageBox.warning(self, "Invalid step settings", str(exc))
+                return
+        self.window.queue_steps.extend(steps)
+        self.specimen_table.clearSelection()
+        owner_label = f" of {self.session.user}" if self.session.user else ""
+        msg = f"Added {_plural(len(steps), 'specimen')}{owner_label} to the queue."
+        if notes:
+            msg += " Not copied: " + "; ".join(notes)
+            self._last_action_status = (f"WARNING - {msg}", "warning")
+        else:
+            self._last_action_status = (f"READY - {msg}", "ready")
+        self.window.changed(f"Queue: added {_plural(len(steps), 'specimen')}{owner_label} from database")
+
+    def add_selected_to_queue(self) -> None:
+        self._add_specimens(self._selected_specimens())
+
+    def _update_manual_match(self) -> None:
+        raw = self.sample_id.text().strip()
+        if not raw:
+            _set_status_line(
+                self.manual_match_label,
+                "Enter a sample or specimen ID to add with the current step settings.",
+                "neutral",
+            )
+            return
+        if not self.session.connected or not self.session.user:
+            _set_status_line(
+                self.manual_match_label,
+                "OFFLINE - Not connected to a user's specimens: will be added without database details.",
+                "neutral",
+            )
+            return
+        specimen = self.session.specimen_by_id(raw)
+        if specimen is not None:
+            _set_status_line(
+                self.manual_match_label,
+                f"READY - Found in the database ({self.session.user}): details will be filled.",
+                "ready",
+            )
+            if self.sample_views.currentIndex() == 1:
+                self._detail_mode = "manual"
+                self._detail_specimen = specimen
+                self._detail_sample = None
+                self._update_detail_pane()
+        else:
+            _set_status_line(
+                self.manual_match_label,
+                f"WARNING - Not found in {self.session.user}'s specimens: will be added without database details.",
+                "warning",
+            )
+
+    # -------------------------------------------------------- step settings
 
     def update_fields(self) -> None:
         has_measurement = self.measurement.currentText() != MeasurementType.NONE.value
@@ -358,29 +1132,63 @@ class QueuePage(QWidget):
         self.value.setEnabled(treatment is not TreatmentType.NONE)
         unit = _treatment_unit(treatment)
         self.value.setSuffix(f" {unit}" if unit else "")
+        self._update_step_preview()
 
-    def _update_toolbar_state(self) -> None:
-        has_steps = bool(self.window.queue_steps)
-        has_selection = bool(self.table.selectedIndexes())
-        for name in ("Edit recipe", "Duplicate", "Move up", "Move down", "Remove selected"):
-            self._toolbar_buttons[name].setEnabled(has_selection)
-        self._toolbar_buttons["Clear"].setEnabled(has_steps)
-        self._toolbar_buttons["Export queue"].setEnabled(has_steps)
+    def _update_step_preview(self) -> None:
+        measurement = MeasurementType(self.measurement.currentText())
+        treatment = TreatmentType(self.treatment.currentText())
+        order = TreatmentOrder(self.order.currentText())
 
-    def add_step(self) -> None:
-        if self.window.engine.active:
-            return
-        try:
-            step = self.step_for_sample(SampleMetadata(sample_id=self.sample_id.text().strip()))
-        except (DomainValidationError, ValueError) as exc:
-            QMessageBox.warning(self, "Invalid queue step", str(exc))
-            return
-        self.window.queue_steps.append(step)
-        self.sample_id.clear()
-        self.window.changed(f"Added {step.sample.sample_id} to the queue")
+        measure_phrase = ""
+        if measurement is not MeasurementType.NONE:
+            what = "moment" if measurement is MeasurementType.MAGNETIC_MOMENT else "susceptibility"
+            mode = MeasurementMode(self.mode.currentText())
+            if mode is MeasurementMode.CONTINUOUS:
+                measure_phrase = f"measure {what} continuously"
+            else:
+                raw_parts = [p.strip() for p in self.positions.text().split(",") if p.strip()]
+                try:
+                    positions = tuple(float(p) for p in raw_parts)
+                except ValueError:
+                    _set_status_line(
+                        self.step_preview,
+                        "WARNING - Positions must be comma-separated numbers in mm.",
+                        "warning",
+                    )
+                    return
+                if not positions:
+                    _set_status_line(
+                        self.step_preview,
+                        "WARNING - Enter at least one discrete measurement position in mm.",
+                        "warning",
+                    )
+                    return
+                if len(positions) == 1:
+                    measure_phrase = f"measure {what} at {positions[0]:g} mm"
+                else:
+                    measure_phrase = (
+                        f"measure {what} at {len(positions)} positions "
+                        f"({min(positions):g}–{max(positions):g} mm)"
+                    )
+
+        pause = max(0.1, self.value.value()) if treatment is TreatmentType.PAUSE else None
+        treat_phrase = _format_treatment_short(treatment, self.value.value(), pause)
+
+        if measure_phrase and treat_phrase:
+            if order is TreatmentOrder.BEFORE_MEASUREMENT:
+                preview = f"Each sample: {treat_phrase}, then {measure_phrase}"
+            else:
+                preview = f"Each sample: {measure_phrase}, then {treat_phrase}"
+        elif measure_phrase:
+            preview = f"Each sample: {measure_phrase}"
+        elif treat_phrase:
+            preview = f"Each sample: {treat_phrase} (no measurement)"
+        else:
+            preview = "Each sample: no measurement or treatment selected"
+        _set_status_line(self.step_preview, preview, "neutral")
 
     def step_for_sample(self, sample: SampleMetadata) -> QueueStep:
-        """A queue step for ``sample`` with the settings in the Add a step form.
+        """A queue step for ``sample`` with the settings in the Step settings form.
 
         Raises DomainValidationError or ValueError when the form is invalid.
         """
@@ -411,7 +1219,7 @@ class QueuePage(QWidget):
         )
 
     def step_summary(self) -> str:
-        """The Add a step settings in words, for other pages that add samples."""
+        """The Step settings in words, for summaries and tooltips."""
         parts = [self.measurement.currentText()]
         if self.measurement.currentText() != MeasurementType.NONE.value:
             parts.append(self.mode.currentText().lower())
@@ -421,6 +1229,86 @@ class QueuePage(QWidget):
         if treatment != TreatmentType.NONE.value:
             parts.append(f"{treatment} {self.value.value():g}{self.value.suffix()}".rstrip())
         return ", ".join(parts)
+
+    # ------------------------------------------------------- queue actions
+
+    def _update_toolbar_state(self) -> None:
+        has_steps = bool(self.window.queue_steps)
+        has_selection = bool(self.table.selectedIndexes())
+        running = self.window.engine.active
+        for name in ("Apply step settings", "Edit recipe", "Duplicate", "Move up", "Move down", "Remove selected"):
+            self._toolbar_buttons[name].setEnabled(has_selection and not running)
+        self._toolbar_buttons["Clear"].setEnabled(has_steps and not running)
+        self._toolbar_buttons["Export queue"].setEnabled(has_steps)
+        self._toolbar_buttons["Fill from database"].setEnabled(
+            bool(self.session.specimens) and has_steps and not running and not self.session.busy
+        )
+        self.start_run_button.setEnabled(has_steps and not running)
+        self.start_run_button.setText("Run in progress" if running else "Start run")
+
+    def add_step(self) -> None:
+        if self.window.engine.active:
+            return
+        raw_id = self.sample_id.text().strip()
+        try:
+            sample = SampleMetadata(sample_id=raw_id)
+            matched = self.session.specimen_by_id(raw_id)
+            if matched is not None:
+                sample = fill_from_specimen(sample, matched)
+            step = self.step_for_sample(sample)
+        except (DomainValidationError, ValueError) as exc:
+            QMessageBox.warning(self, "Invalid queue step", str(exc))
+            return
+        self.window.queue_steps.append(step)
+        self.sample_id.clear()
+        self.window.changed(f"Added {step.sample.sample_id} to the queue")
+
+    def fill_queue_details(self) -> None:
+        if self.window.engine.active or not self.session.specimens:
+            return
+        by_id = {s.specimen_id: s for s in self.session.specimens}
+        updated = 0
+        steps = list(self.window.queue_steps)
+        for index, step in enumerate(steps):
+            specimen = by_id.get(step.sample.sample_id)
+            if specimen is None:
+                continue
+            sample = fill_from_specimen(step.sample, specimen)
+            if sample != step.sample:
+                steps[index] = replace(step, sample=sample)
+                updated += 1
+        if updated:
+            self.window.queue_steps[:] = steps
+            msg = f"Filled details for {_plural(updated, 'queue step')} from {self.session.user}'s specimens."
+            self._last_action_status = (f"READY - {msg}", "ready")
+            self.window.changed(f"Database: filled details for {updated} queue steps")
+        else:
+            msg = "No queued sample IDs match these specimens, or their details are already filled."
+            self._last_action_status = (f"WARNING - {msg}", "warning")
+            self._sync_database_controls()
+
+    def apply_step_settings_to_selected(self) -> None:
+        if self.window.engine.active:
+            return
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        if not rows:
+            return
+        updated = list(self.window.queue_steps)
+        for row in rows:
+            try:
+                updated[row] = self.step_for_sample(updated[row].sample)
+            except (DomainValidationError, ValueError) as exc:
+                QMessageBox.warning(self, "Invalid step settings", str(exc))
+                return
+        self.window.queue_steps[:] = updated
+        self.window.changed(f"Applied step settings to {_plural(len(rows), 'queue row')}")
+        model = self.table.model()
+        if model is not None:
+            for row in rows:
+                self.table.selectionModel().select(
+                    model.index(row, 0),
+                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                )
 
     def remove_selected(self) -> None:
         if self.window.engine.active:
@@ -496,22 +1384,218 @@ class QueuePage(QWidget):
         self.window.changed("Reordered queue")
         self.table.selectRow(target)
 
+    # --------------------------------------------------------- detail pane
+
+    def _on_queue_selection_changed(self) -> None:
+        self._update_toolbar_state()
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        if rows and rows[-1] < len(self.window.queue_steps):
+            sample = self.window.queue_steps[rows[-1]].sample
+            self._detail_mode = "queue"
+            self._detail_sample = sample
+            self._detail_specimen = self.session.specimen_by_id(sample.sample_id)
+            self._update_detail_pane()
+        elif self._detail_mode == "queue":
+            self._detail_mode = "none"
+            self._detail_sample = None
+            self._detail_specimen = None
+            self._update_detail_pane()
+
+    def _set_detail_issues(self, issues: list[tuple[str, str]]) -> None:
+        while self.detail_issues_layout.count():
+            item = self.detail_issues_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        if not issues:
+            badge = chip("Complete record", "success")
+            self.detail_issues_layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignLeft)
+            return
+        for text, tone in issues:
+            badge = chip(text, tone)
+            badge.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            badge.setWordWrap(True)
+            badge.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+            self.detail_issues_layout.addWidget(badge)
+
+    def _detail_sample_id(self) -> str:
+        if self._detail_mode in ("specimen", "manual") and self._detail_specimen is not None:
+            return self._detail_specimen.specimen_id.strip()
+        if self._detail_mode == "queue" and self._detail_sample is not None:
+            return self._detail_sample.sample_id.strip()
+        return ""
+
+    def _plots_page(self):
+        pages = getattr(self.window, "pages", None)
+        return pages.get("Plots") if isinstance(pages, dict) else None
+
+    def _update_view_results_button(self) -> None:
+        plots_page = self._plots_page()
+        can_view = plots_page is not None and hasattr(plots_page, "show_sample")
+        sample_id = self._detail_sample_id()
+        if not can_view:
+            self.view_results_button.setEnabled(False)
+            self.view_results_button.setToolTip("Results view not available")
+        elif not sample_id:
+            self.view_results_button.setEnabled(False)
+            self.view_results_button.setToolTip("Select a specimen or queue row to view its results")
+        else:
+            self.view_results_button.setEnabled(True)
+            self.view_results_button.setToolTip(f"Open Results page for {sample_id}")
+
+    def view_selected_results(self) -> None:
+        sample_id = self._detail_sample_id()
+        plots_page = self._plots_page()
+        if sample_id and plots_page is not None and hasattr(plots_page, "show_sample"):
+            plots_page.show_sample(sample_id)
+
+    def _update_detail_pane(self) -> None:
+        if self._detail_mode in ("specimen", "manual") and self._detail_specimen is not None:
+            spec = self._detail_specimen
+            set_chip(
+                self.detail_context_chip,
+                "DB match" if self._detail_mode == "manual" else "Specimen",
+                "accent",
+            )
+            values = {
+                "id": spec.specimen_id or "—",
+                "owner": spec.owner or "—",
+                "batch": spec.batch_id or "—",
+                "description": spec.description or "—",
+                "length": format_length(spec.length_cm) or "Not set",
+                "mass": format_mass(spec.mass_g) or "Not set",
+                "volume": format_volume(spec.volume_cc) or "Not set",
+                "orientation": format_orientation(spec.azimuth_deg, spec.plunge_deg) or "Not set",
+            }
+            for key, text in values.items():
+                self.detail_fields[key].setText(text)
+                self.detail_fields[key].setToolTip(text if key == "description" else "")
+            self._set_detail_issues(specimen_issues(spec))
+            self.detail_empty.setVisible(False)
+            self.detail_content.setVisible(True)
+            self._detail_scroll.setVisible(True)
+            self._update_view_results_button()
+            return
+
+        if self._detail_mode == "queue" and self._detail_sample is not None:
+            sample = self._detail_sample
+            from_db = bool(sample.owner)
+            set_chip(
+                self.detail_context_chip,
+                "Database" if from_db else "Manual",
+                "accent" if from_db else "neutral",
+            )
+            values = {
+                "id": sample.sample_id or "—",
+                "owner": sample.owner or "—",
+                "batch": sample.collection or "—",
+                "description": sample.name or "—",
+                "length": format_length(sample.length_cm) or "Not set",
+                "mass": format_mass(sample.mass_g) or "Not set",
+                "volume": format_volume(sample.volume_cc) or "Not set",
+                "orientation": format_orientation(sample.azimuth_deg, sample.plunge_deg) or "Not set",
+            }
+            for key, text in values.items():
+                self.detail_fields[key].setText(text)
+                self.detail_fields[key].setToolTip(text if key == "description" else "")
+            self._set_detail_issues(sample_issues(sample, self._detail_specimen))
+            self.detail_empty.setVisible(False)
+            self.detail_content.setVisible(True)
+            self._detail_scroll.setVisible(True)
+            self._update_view_results_button()
+            return
+
+        set_chip(self.detail_context_chip, "No selection", "neutral")
+        self.detail_empty.setVisible(True)
+        self.detail_content.setVisible(False)
+        self._detail_scroll.setVisible(False)
+        self._update_view_results_button()
+
+    # -------------------------------------------------------------- refresh
+
+    def _refresh_queue_table(self) -> None:
+        steps = self.window.queue_steps
+        selected_rows = {index.row() for index in self.table.selectedIndexes()}
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(steps))
+        accent_color = style_token("accent")
+        muted_color = style_token("ink_secondary")
+        db_icon = small_icon("Database", accent_color, size=14)
+        accent_brush = QBrush(QColor(accent_color))
+        muted_brush = QBrush(QColor(muted_color))
+
+        for row, step in enumerate(steps):
+            sample = step.sample
+            from_db = bool(sample.owner)
+            sample_tip = format_sample_tooltip(sample)
+
+            num_item = mono_table_item(str(row + 1), align_right=True)
+            sample_item = QTableWidgetItem(sample.sample_id)
+            sample_item.setToolTip(sample_tip)
+
+            source_item = QTableWidgetItem("Database" if from_db else "Manual")
+            if from_db:
+                source_item.setIcon(db_icon)
+                source_item.setForeground(accent_brush)
+                source_item.setToolTip(f"Linked to IRM database record (owner: {sample.owner})")
+            else:
+                source_item.setForeground(muted_brush)
+                source_item.setToolTip("Added manually without a database owner")
+
+            owner_item = QTableWidgetItem(sample.owner or "—")
+            owner_item.setToolTip(sample_tip)
+
+            compact = _format_step_compact(step)
+            step_item = QTableWidgetItem(compact)
+            detail_parts = [
+                f"Measurement: {step.measurement_type.value}",
+                f"Mode: {step.measurement_mode.value if step.measurement_mode else 'None'}",
+                f"Treatment: {step.treatment_type.value} ({_format_step_value(step) or 'none'})",
+                f"Order: {step.treatment_order.value}",
+            ]
+            step_item.setToolTip("\n".join(detail_parts))
+
+            self.table.setItem(row, 0, num_item)
+            self.table.setItem(row, 1, sample_item)
+            self.table.setItem(row, 2, source_item)
+            self.table.setItem(row, 3, owner_item)
+            self.table.setItem(row, 4, step_item)
+
+        model = self.table.model()
+        if model is not None:
+            for row in sorted(selected_rows):
+                if row < len(steps):
+                    self.table.selectionModel().select(
+                        model.index(row, 0),
+                        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                    )
+        self.table.blockSignals(False)
+
+        # Keep detail pane fresh if a queued row was updated (e.g. Fill from database or Edit).
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        if rows and rows[-1] < len(steps) and self._detail_mode == "queue":
+            sample = steps[rows[-1]].sample
+            self._detail_sample = sample
+            self._detail_specimen = self.session.specimen_by_id(sample.sample_id)
+            self._update_detail_pane()
+        elif not rows and self._detail_mode == "queue":
+            self._detail_mode = "none"
+            self._detail_sample = None
+            self._detail_specimen = None
+            self._update_detail_pane()
+
     def refresh(self) -> None:
         self.setEnabled(not self.window.engine.active)
+        self._refresh_queue_table()
         steps = self.window.queue_steps
-        self.table.setRowCount(len(steps))
-        for row, step in enumerate(steps):
-            self.table.setItem(row, 0, mono_table_item(str(row + 1), align_right=True))
-            self.table.setItem(row, 1, QTableWidgetItem(step.sample.sample_id))
-            self.table.setItem(row, 2, QTableWidgetItem(step.measurement_type.value))
-            self.table.setItem(row, 3, QTableWidgetItem(step.measurement_mode.value if step.measurement_mode else "None"))
-            self.table.setItem(row, 4, QTableWidgetItem(step.treatment_type.value))
-            self.table.setItem(row, 5, QTableWidgetItem(step.treatment_order.value))
-            self.table.setItem(row, 6, mono_table_item(_format_step_value(step), align_right=True))
         samples = len({step.sample.sample_id for step in steps})
         set_chip(self.steps_chip, _plural(len(steps), "step"), "accent" if steps else "neutral")
         set_chip(self.samples_chip, _plural(samples, "sample"))
+        self._sync_database_controls()
+        self._update_specimen_actions()
         self._update_toolbar_state()
+        self._update_view_results_button()
 
 
 class RunPage(QWidget):
@@ -765,70 +1849,6 @@ class RunPage(QWidget):
             else:
                 self._set_counts(self._active_action_index, total)
                 set_status_pill(self.mode_pill, "Simulated", "simulated")
-
-
-class PlotsPage(QWidget):
-    PLOT_LIMIT = 400
-
-    def __init__(self, window: "MainWindow") -> None:
-        super().__init__()
-        self.window = window
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(10)
-        self.header = PageHeader("Plots", "Sample readings. XYZ and intensity in a.u.; inclination and declination in degrees.")
-        self.header.subtitle.setToolTip("a.u. = arbitrary units")
-        self.instrument = QComboBox()
-        self.instrument.addItems(["SQUID", "MS"])
-        self.instrument.setToolTip("Instrument whose readings are plotted")
-        self.sample_filter = QComboBox()
-        self.sample_filter.addItem("All samples", None)
-        self.sample_filter.setMinimumWidth(140)
-        self.header.add_action(_field_label("Instrument"))
-        self.header.add_action(self.instrument)
-        self.header.actions.addSpacing(6)
-        self.header.add_action(_field_label("Sample"))
-        self.header.add_action(self.sample_filter)
-        self.status_pill = self.header.add_chip(status_pill("No data", "none"))
-        self.count_label = self.header.add_chip(chip("0 sample readings"))
-        self.count_label.setToolTip(f"The plots show at most the latest {self.PLOT_LIMIT} sample readings.")
-        root.addWidget(self.header)
-
-        self.plots = MeasurementPlots()
-        root.addWidget(self.plots, 1)
-
-        self.instrument.currentIndexChanged.connect(self.filter_records)
-        self.sample_filter.currentIndexChanged.connect(self.filter_records)
-        self.setTabOrder(self.instrument, self.sample_filter)
-
-    def refresh(self) -> None:
-        current = self.sample_filter.currentData()
-        self.sample_filter.blockSignals(True)
-        self.sample_filter.clear()
-        self.sample_filter.addItem("All samples", None)
-        for sample in sorted({str(r.get("sample_id", "")) for r in self.window.results}):
-            self.sample_filter.addItem(sample, sample)
-        self.sample_filter.setCurrentIndex(max(0, self.sample_filter.findData(current)))
-        self.sample_filter.blockSignals(False)
-        self.filter_records()
-
-    def filter_records(self, *args) -> None:
-        sample = self.sample_filter.currentData()
-        filtered = [
-            r for r in self.window.results
-            if r.get("instrument") == self.instrument.currentText()
-            and (sample is None or r.get("sample_id") == sample)
-        ]
-        self.plots.set_records(filtered)
-        plotted = len(self.plots.records)
-        text = _plural(plotted, "sample reading")
-        if plotted >= self.PLOT_LIMIT:
-            text = f"Latest {self.PLOT_LIMIT} sample readings"
-        set_chip(self.count_label, text)
-        if plotted > 0:
-            set_status_pill(self.status_pill, "Simulated", "simulated")
-        else:
-            set_status_pill(self.status_pill, "No data", "none")
 
 
 class InstrumentsPage(QWidget):

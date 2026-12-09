@@ -289,6 +289,9 @@ _STYLE_TOKENS: dict[str, dict[str, str]] = {
         "tooltip_bg": "#FFFFFF",
         "tooltip_fg": "#17202E",
         "mono_bg": "rgba(255, 255, 255, 170)",
+        "dock_title_bg": "rgba(255, 255, 255, 210)",
+        "dock_close_icon": "dock-close-light.svg",
+        "dock_float_icon": "dock-float-light.svg",
     },
     DARK_THEME: {
         "window_bg": "#0C111B",
@@ -335,6 +338,9 @@ _STYLE_TOKENS: dict[str, dict[str, str]] = {
         "tooltip_bg": "#161D2B",
         "tooltip_fg": "#E7ECF4",
         "mono_bg": "rgba(12, 17, 27, 150)",
+        "dock_title_bg": "rgba(28, 37, 54, 232)",
+        "dock_close_icon": "dock-close-dark.svg",
+        "dock_float_icon": "dock-float-dark.svg",
     },
 }
 
@@ -388,6 +394,23 @@ QLabel#fieldLabel { color: __ink_secondary__; font-size: 12px; font-weight: 600;
 QLabel#monoValue { color: __ink_strong__; font-family: "Cascadia Mono", "Consolas"; font-size: 12px; }
 QLabel#monoStatus { color: __ink__; font-family: "Cascadia Mono", "Consolas"; font-size: 12px; }
 QLabel#mutedNote, QLabel#secondaryText { color: __ink_secondary__; font-size: 12px; }
+QLabel#statusLine { color: __ink_secondary__; font-size: 12px; font-weight: 600; }
+QLabel#statusLine[level="ready"] { color: __success__; }
+QLabel#statusLine[level="working"] { color: __accent__; }
+QLabel#statusLine[level="warning"] { color: __warning__; }
+QLabel#statusLine[level="error"] { color: __danger__; }
+QLabel#stepBadge {
+    color: __accent__; background: __accent_soft__; border-radius: 9px;
+    min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px;
+    font-size: 11px; font-weight: 700;
+}
+QLabel#stepPreview {
+    color: __ink__; background: __neutral_soft__; border-radius: 8px;
+    padding: 5px 9px; font-size: 12px;
+}
+QLabel#stepPreview[level="warning"] { color: __warning__; background: __warning_soft__; }
+QLabel#detailKey { color: __ink_secondary__; font-size: 11px; font-weight: 600; }
+QLabel#detailValue { color: __ink__; font-size: 12px; }
 QLabel#emptyOverlay { color: __ink_secondary__; font-size: 13px; padding: 18px; background: transparent; }
 QLabel#runStateValue { color: __ink__; font-size: 22px; font-weight: 700; }
 QLabel#runStateValue[stateKind="running"] { color: __accent__; }
@@ -440,6 +463,15 @@ QPushButton[kind="segment"]:checked { background: __accent_soft__; color: __acce
 QPushButton[kind="segment"]:hover { background: __row_hover__; }
 QFrame#segmentGroup { background: __surface_input__; border: 1px solid __border__; border-radius: 10px; }
 QPushButton#compactButton, QPushButton#themeToggle { min-height: 26px; border-radius: 9px; padding: 0 10px; font-size: 12px; }
+QPushButton#panelsButton { padding-right: 26px; }
+QPushButton#panelsButton::menu-indicator {
+    image: url(__ASSETS_DIR__/chevron-down.png);
+    subcontrol-origin: padding;
+    subcontrol-position: right center;
+    right: 9px;
+    width: 10px;
+    height: 6px;
+}
 QPushButton:disabled, QToolButton:disabled { color: __ink_disabled__; background: __surface_input_disabled__; border-color: __border__; }
 QPushButton[kind="primary"]:disabled { color: __accent_disabled_fg__; background: __accent_disabled_bg__; border-color: transparent; }
 QPushButton[kind="danger"]:disabled, QPushButton[kind="stop"]:disabled { color: rgba(255,255,255,200); background: __danger_disabled_bg__; border-color: transparent; }
@@ -518,6 +550,50 @@ QSplitter::handle { background: transparent; border-radius: 3px; }
 QSplitter::handle:vertical { height: 6px; }
 QSplitter::handle:horizontal { width: 6px; }
 QSplitter::handle:hover { background: __accent_soft__; }
+
+/* ---------- dockable page panels ---------- */
+DockArea { background: transparent; }
+DockArea::separator, QMainWindow::separator {
+    background: transparent; width: 8px; height: 8px; border-radius: 4px;
+}
+DockArea::separator:hover, QMainWindow::separator:hover { background: __accent_soft__; }
+QDockWidget {
+    color: __ink__; font-size: 13px; font-weight: 600;
+    titlebar-close-icon: url(__ASSETS_DIR__/__dock_close_icon__);
+    titlebar-normal-icon: url(__ASSETS_DIR__/__dock_float_icon__);
+}
+QDockWidget::title {
+    text-align: left;
+    background: __dock_title_bg__;
+    border: 1px solid __border_glass__;
+    border-bottom: 1px solid __border__;
+    border-top-left-radius: 12px;
+    border-top-right-radius: 12px;
+    padding: 6px 52px 6px 12px;
+}
+QDockWidget::close-button, QDockWidget::float-button {
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    padding: 0px;
+    icon-size: 14px;
+}
+QDockWidget::close-button:hover, QDockWidget::float-button:hover { background: __row_hover__; }
+QDockWidget::close-button:pressed, QDockWidget::float-button:pressed { background: __accent_soft__; }
+QFrame#dockBody {
+    background: __surface_card__;
+    border: 1px solid __border_glass__;
+    border-top: none;
+    border-bottom-left-radius: 12px;
+    border-bottom-right-radius: 12px;
+}
+DockArea QTabBar { qproperty-drawBase: 0; }
+DockArea QTabBar::tab {
+    background: __neutral_soft__; color: __ink_secondary__; border: none; border-radius: 8px;
+    padding: 5px 12px; margin: 0 4px 4px 0; font-weight: 600; font-size: 12px;
+}
+DockArea QTabBar::tab:selected { background: __accent_soft__; color: __accent__; }
+DockArea QTabBar::tab:hover:!selected { background: __row_hover__; color: __ink__; }
 
 /* ---------- tables and lists ---------- */
 QTableWidget, QTableView, QListWidget, QListView, QTreeView {

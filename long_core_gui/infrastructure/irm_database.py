@@ -9,7 +9,11 @@ Evidence (reconstructions/IRM_DATABASE_REVERSE_ENGINEERING.md):
   IRM_Specimens.`Specimen_owner` LIKE '<user>%'`` (backtick quoting: MySQL).
 * ``rem_prop_table.vi`` / ``write_to_IRM_DB2.vi`` (HTML export only; the VIs
   are not in the recovered source): one row per measurement with the fields in
-  ``REM_PROP_COLUMNS``. Table and column names are unverified.
+  ``REM_PROP_COLUMNS``. Table and column names are unverified; the irm_dbview
+  views suggest ``irm_remanence_measurements`` (see the reconstruction notes).
+* The irm_dbview views (read 2026-12-09) name the login column ``IRM_user`` and
+  use ``Specimen_mass[g]`` and ``Specimen_length[cm]``; the server matches table
+  names case-insensitively, so LabVIEW's ``IRM_Specimens`` still resolves.
 
 The live database is reached through ODBC (``pyodbc``, optional). Simulation
 and tests use an in-memory SQLite stand-in with the same tables and SQL.
@@ -25,7 +29,10 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .config import IrmDatabaseSettings
 
-USERS_SQL = "SELECT `user` FROM `irm_users`"
+# LabVIEW selected irm_users.user; the irm_dbview views name it IRM_user, so the
+# login column is matched by name (_USER_COLUMNS).
+USERS_SQL = "SELECT * FROM `irm_users`"
+_USER_COLUMNS = ("irmuser", "user", "username", "login")
 SPECIMENS_SQL = (
     "SELECT IRM_Specimens.* FROM `IRM_Specimens` "
     "WHERE IRM_Specimens.`Specimen_owner` LIKE ?"
@@ -58,13 +65,13 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "description": ("specimendescription", "description", "descrip", "specimendescrip", "desc"),
     "owner": ("specimenowner", "owner", "user", "userid"),
     "batch_id": ("batchid", "batch", "specimenbatch"),
-    "length_cm": ("lengthcm", "length", "specimenlength", "len"),
+    "length_cm": ("specimenlengthcm", "lengthcm", "length", "specimenlength", "len"),
     "azimuth_deg": ("specimenazimuth", "azimuth", "specaz", "az", "specimenaz"),
     "plunge_deg": ("specimenplunge", "plunge", "specpl", "specimendip", "pl", "dip"),
     "site_azimuth_deg": ("siteazimuth", "siteaz"),
     "site_plunge_deg": ("siteplunge", "sitepl", "sitedip"),
-    "mass_g": ("specimenmass", "massg", "mass"),
-    "volume_cc": ("specimenvolume", "volumecc", "volume", "vol"),
+    "mass_g": ("specimenmassg", "specimenmass", "massg", "mass"),
+    "volume_cc": ("specimenvolumecc", "specimenvolume", "volumecc", "volume", "vol"),
     "key": ("key", "specimenkey", "pk", "id"),
 }
 
@@ -177,8 +184,12 @@ class IrmDatabase:
 
     def users(self) -> list[str]:
         """get_usernames.vi: every login in irm_users, sorted case-insensitively."""
-        _, rows = self._execute(USERS_SQL)
-        names = {_text(row[0]) for row in rows if row and _text(row[0])}
+        columns, rows = self._execute(USERS_SQL)
+        normalized = [_norm(name) for name in columns]
+        index = next((normalized.index(alias) for alias in _USER_COLUMNS if alias in normalized), None)
+        if index is None:
+            raise IrmDatabaseError(f"irm_users has no login column (columns: {', '.join(columns)})")
+        names = {_text(row[index]) for row in rows if _text(row[index])}
         return sorted(names, key=str.casefold)
 
     def specimens(self, owner: str) -> list[Specimen]:
@@ -242,12 +253,14 @@ def open_odbc(settings: IrmDatabaseSettings, password: str, *, timeout_s: int = 
     return IrmDatabase(connection, settings.connection_string)
 
 
+# Column names follow the irm_dbview views (checked 2026-12-09), plus LabVIEW's
+# site orientation fields.
 SIMULATED_SCHEMA = (
-    "CREATE TABLE `irm_users` (`user` TEXT PRIMARY KEY)",
+    "CREATE TABLE `irm_users` (`IRM_user` TEXT PRIMARY KEY, `Key` INTEGER)",
     "CREATE TABLE `IRM_Specimens` (`Specimen_ID` TEXT, `Specimen_description` TEXT, "
-    "`Length_cm` REAL, `Batch_ID` TEXT, `Specimen_azimuth` REAL, `Specimen_plunge` REAL, "
-    "`Site_azimuth` REAL, `Site_plunge` REAL, `Specimen_mass` REAL, `Specimen_volume` REAL, "
-    "`Specimen_owner` TEXT, `Specimen_key` INTEGER PRIMARY KEY)",
+    "`Specimen_length[cm]` REAL, `Batch_ID` TEXT, `Specimen_azimuth` REAL, `Specimen_plunge` REAL, "
+    "`Site_azimuth` REAL, `Site_plunge` REAL, `Specimen_mass[g]` REAL, `Specimen_volume` REAL, "
+    "`Specimen_owner` TEXT, `Key` INTEGER PRIMARY KEY)",
     "CREATE TABLE `rem_prop` (" + ", ".join(f"`{c}`" for c in REM_PROP_COLUMNS) + ")",
 )
 
@@ -277,10 +290,10 @@ def open_simulated(
         return IrmDatabase(connection, "simulated database", simulated=True)
     for statement in SIMULATED_SCHEMA:
         connection.execute(statement)
-    connection.executemany("INSERT INTO `irm_users` VALUES (?)", [(name,) for name in users])
+    connection.executemany("INSERT INTO `irm_users` (`IRM_user`) VALUES (?)", [(name,) for name in users])
     connection.executemany(
-        "INSERT INTO `IRM_Specimens` (`Specimen_ID`, `Specimen_description`, `Length_cm`, `Batch_ID`, "
-        "`Specimen_azimuth`, `Specimen_plunge`, `Site_azimuth`, `Site_plunge`, `Specimen_mass`, "
+        "INSERT INTO `IRM_Specimens` (`Specimen_ID`, `Specimen_description`, `Specimen_length[cm]`, `Batch_ID`, "
+        "`Specimen_azimuth`, `Specimen_plunge`, `Site_azimuth`, `Site_plunge`, `Specimen_mass[g]`, "
         "`Specimen_volume`, `Specimen_owner`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         specimens,
     )

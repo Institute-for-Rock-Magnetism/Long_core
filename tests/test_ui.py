@@ -20,6 +20,10 @@ APP = QApplication.instance() or QApplication([])
 
 class DesktopWorkflowTests(unittest.TestCase):
     def setUp(self):
+        env_patch = patch.dict(os.environ, {}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("LONG_CORE_IRMDB_PASSWORD", None)
         self.temp = tempfile.TemporaryDirectory()
         self.repo = WorkspaceRepository(Path(self.temp.name)/"data")
         self.ui_settings = QSettings(str(Path(self.temp.name) / "ui.ini"), QSettings.Format.IniFormat)
@@ -396,3 +400,51 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertGreater(len(self.window.events), 0, "Clear view must not drop recorded events")
         self.window.log_event("delta event")
         self.assertEqual(logs.text.count(), 1)
+
+    def test_queue_database_and_run_data_expose_dock_areas_and_reset_layout(self):
+        from long_core_gui.ui.dock_layout import DockArea
+
+        expected = (
+            ("Queue", "queue", ["samples", "steps", "review", "details"], ("samples", "details"), "steps"),
+            ("Database", "database", ["results", "history"], ("results", "history"), "history"),
+            ("Run data", "run_data", ["filters", "measurements", "details"], ("filters", "details"), "measurements"),
+        )
+        self.window.resize(1440, 900)
+        for page_name, area_key, panel_keys, tab_pair, hide_key in expected:
+            self.window.show_page(page_name)
+            APP.processEvents()
+            page = self.window.pages[page_name]
+            area = page.dock_area
+            self.assertIsInstance(area, DockArea)
+            self.assertEqual(area.key, area_key)
+            self.assertEqual(list(area.panels), panel_keys)
+            self.assertIsNotNone(page.panels_button.menu())
+
+            first, second = tab_pair
+            self.assertFalse(bool(area.tabifiedDockWidgets(area.panels[first])), f"{page_name} default should not be tabbed at 1440x900")
+            area.tabify(first, second)
+            APP.processEvents()
+            self.assertTrue(bool(area.tabifiedDockWidgets(area.panels[first])), page_name)
+
+            area.panels[hide_key].hide()
+            APP.processEvents()
+            self.assertTrue(area.panels[hide_key].isHidden(), page_name)
+
+            area.reset_layout()
+            APP.processEvents()
+            self.assertFalse(bool(area.tabifiedDockWidgets(area.panels[first])), page_name)
+            for key in panel_keys:
+                self.assertFalse(area.panels[key].isHidden(), f"{page_name}.{key}")
+
+        queue = self.window.pages["Queue"]
+        queue_titles = {k: dock.windowTitle() for k, dock in queue.dock_area.panels.items()}
+        self.assertEqual(
+            queue_titles,
+            {"samples": "1 Samples", "steps": "2 Steps", "review": "3 Review", "details": "Sample details"},
+        )
+        self.window.show_page("Queue")
+        APP.processEvents()
+        specimen_rows = queue.specimen_table.viewport().height() / queue.specimen_table.verticalHeader().defaultSectionSize()
+        queue_rows = queue.table.viewport().height() / queue.table.verticalHeader().defaultSectionSize()
+        self.assertGreaterEqual(specimen_rows, 9.5, f"specimen table too short: {specimen_rows:.1f} rows")
+        self.assertGreaterEqual(queue_rows, 5.5, f"queue table too short: {queue_rows:.1f} rows")
