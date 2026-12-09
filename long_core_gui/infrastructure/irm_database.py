@@ -47,8 +47,6 @@ REM_PROP_COLUMNS: tuple[str, ...] = (
     "Meas Code", "Meas Type",
 )
 
-PASSWORD_ENV = "LONG_CORE_IRMDB_PASSWORD"
-
 
 class IrmDatabaseError(RuntimeError):
     """The database could not be reached or refused a statement."""

@@ -8,7 +8,7 @@ in sync without duplicating connections or blocking the GUI thread.
 from __future__ import annotations
 
 import math
-import os
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from PySide6.QtCore import QObject, QThread, Signal
@@ -16,7 +16,6 @@ from PySide6.QtCore import QObject, QThread, Signal
 from ..domain import SampleMetadata
 from ..infrastructure.config import IrmDatabaseSettings
 from ..infrastructure.irm_database import (
-    PASSWORD_ENV,
     IrmDatabase,
     Specimen,
     open_odbc,
@@ -29,8 +28,11 @@ if TYPE_CHECKING:
 
 SIMULATED, LIVE = "simulated", "live"
 LAST_USER_SETTING_KEY = "database/last_user"
+LAST_LOGIN_SETTING_KEY = "database/last_login"
 
-PasswordPrompt = Callable[[str, str], tuple[str, bool]]
+# (suggested login, where the database is) -> Credentials, or None when cancelled.
+# See database_login.SignInDialog; each person signs in with their own login.
+CredentialsPrompt = Callable[[str, str], Any]
 
 
 class _Task(QThread):
@@ -219,6 +221,18 @@ def format_specimen_tooltip(specimen: Specimen, extra_warning: str = "") -> str:
 # --------------------------------------------------------------- session
 
 
+def sign_in_problem(error: str) -> str:
+    """Say in plain words why signing in failed; the raw driver text goes to the log."""
+    text = error.casefold()
+    if "access denied" in text or "28000" in text or "authentication" in text:
+        return "the user name or password was not accepted."
+    if "data source name not found" in text or "im002" in text or "pyodbc" in text and "not installed" in text:
+        return "this computer is not set up for the IRM lab database (ask the lab manager)."
+    if any(word in text for word in ("can't connect", "cannot connect", "2003", "2005", "timeout", "timed out", "unreachable")):
+        return "the database server could not be reached. Check the network (campus network or VPN)."
+    return error
+
+
 class DatabaseSession(QObject):
     """Single shared IRM database connection owned by ``MainWindow``."""
 
@@ -241,7 +255,8 @@ class DatabaseSession(QObject):
         self.last_message: str = "Connect to load users and browse specimens."
         self.last_level: str = "neutral"
         self._task: _Task | None = None
-        self._password: str = ""
+        self.login: str = ""  # database login of the signed-in person (IRM database only)
+        self._attempted_login: str = ""
 
     # ------------------------------------------------------------ properties
 
@@ -279,7 +294,7 @@ class DatabaseSession(QObject):
         if self.connected:
             if self.database is not None and self.database.simulated:
                 return ("Practice database", "accent")
-            return ("IRM database", "success")
+            return (f"IRM database: {self.login}" if self.login else "IRM database", "success")
         return ("Not connected", "neutral")
 
     def prefixed_status(self) -> tuple[str, str]:
@@ -388,36 +403,62 @@ class DatabaseSession(QObject):
 
     # ----------------------------------------------------------- connection
 
+    def default_login(self) -> str:
+        """User name to suggest in the sign-in dialog."""
+        return self._attempted_login or self.saved_login() or self.settings.user
+
+    def saved_login(self) -> str:
+        store = self._settings_store()
+        return str(store.value(LAST_LOGIN_SETTING_KEY, "") or "").strip() if store is not None else ""
+
+    def _remember_login(self, login: str, remember: bool) -> None:
+        store = self._settings_store()
+        if store is None:
+            return
+        if remember:
+            store.setValue(LAST_LOGIN_SETTING_KEY, login)
+        else:
+            store.remove(LAST_LOGIN_SETTING_KEY)
+        store.sync()
+
     def connect(
         self,
         source: str | None = None,
         *,
-        password_prompt: PasswordPrompt | None = None,
+        credentials_prompt: CredentialsPrompt | None = None,
         auto_choose_user: str = "",
     ) -> bool:
+        """Connect; the IRM database asks each person for their own login and password.
+
+        The password goes to the connection attempt only; it is not kept.
+        """
         if self.connected or self.busy:
             return False
         target = source if source in (SIMULATED, LIVE) else self.source
         self.source = target
         if target == LIVE:
-            settings = self.settings
-            password = self._password or os.environ.get(PASSWORD_ENV, "")
-            if not password:
-                if password_prompt is None:
-                    return False
-                password, ok = password_prompt(
-                    "IRM database",
-                    f"Password for {settings.user or 'the database'} on {settings.connection_string}",
-                )
-                if not ok:
-                    return False
-            self._password = password
+            if credentials_prompt is None:
+                return False
+            credentials = credentials_prompt(self.default_login(), self.settings.connection_string)
+            if credentials is None or not credentials.login.strip() or not credentials.password:
+                return False
+            login = credentials.login.strip()
+            self._attempted_login = login
+            self._remember_login(login, credentials.remember_login)
+            settings = replace(self.settings, user=login)
+            password = credentials.password
+            del credentials
 
             def work():
                 database = open_odbc(settings, password)
                 return database, database.users()
+
+            # The person signing in is usually also the specimen owner.
+            choose = auto_choose_user or login
         else:
+            login = ""
             practice = self.practice_path
+            choose = auto_choose_user
 
             def work():
                 database = open_simulated(practice)
@@ -425,22 +466,29 @@ class DatabaseSession(QObject):
 
         return self.run_task(
             work,
-            lambda result, error: self._on_connected(result, error, auto_choose_user),
-            "Connecting...",
+            lambda result, error: self._on_connected(result, error, choose, login),
+            "Signing in..." if target == LIVE else "Connecting...",
         )
 
-    def _on_connected(self, result: Any, error: str, auto_choose_user: str) -> None:
+    def _on_connected(self, result: Any, error: str, auto_choose_user: str, login: str = "") -> None:
         if error:
-            self._password = ""
-            self.set_message(f"Could not connect: {error}", "error")
+            self.login = ""
+            if login:
+                self.set_message(f"Could not sign in as {login}: {sign_in_problem(error)}", "error")
+            else:
+                self.set_message(f"Could not connect: {error}", "error")
             self._window.log_event(f"Database: could not connect: {error}", 30)
             self.connection_changed.emit(False)
             return
         self.database, self.users = result
+        self.login = login
         self.user = ""
         self.specimens = []
         self._specimens_by_id = {}
-        self._window.log_event(f"Database: connected to the {self.target_label()}")
+        self._window.log_event(
+            f"Database: signed in to the {self.target_label()} as {login}" if login
+            else f"Database: connected to the {self.target_label()}"
+        )
         self.connection_changed.emit(True)
         self.users_changed.emit()
 
@@ -449,8 +497,9 @@ class DatabaseSession(QObject):
             self.choose_user(matched)
             return
         if self.users:
+            signed_in = f"Signed in as {login}. " if login else ""
             self.set_message(
-                f"Connected to the {self.target_label()}. "
+                f"{signed_in}Connected to the {self.target_label()}. "
                 f"{len(self.users)} user{'s' if len(self.users) != 1 else ''}. Choose one to see their specimens.",
                 "ready",
             )
@@ -469,25 +518,18 @@ class DatabaseSession(QObject):
                 return name
         return ""
 
-    def try_auto_connect(self) -> bool:
-        """Connect to the IRM database at startup when ``PASSWORD_ENV`` is set."""
-        if self.connected or self.busy:
-            return False
-        if not os.environ.get(PASSWORD_ENV, ""):
-            return False
-        return self.connect(LIVE, password_prompt=None, auto_choose_user=self.last_saved_user())
-
     def disconnect(self) -> None:
         if self.busy:
             return
         if self.database is not None:
             self.database.close()
         self.database = None
+        self.login = ""
         self.users = []
         self.specimens = []
         self._specimens_by_id = {}
         self.user = ""
-        self.set_message("Disconnected.", "neutral")
+        self.set_message("Signed out." if self.source == LIVE else "Disconnected.", "neutral")
         self.connection_changed.emit(False)
         self.users_changed.emit()
         self.specimens_changed.emit()

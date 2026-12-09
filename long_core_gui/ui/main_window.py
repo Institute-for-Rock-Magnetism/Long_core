@@ -70,7 +70,6 @@ class MainWindow(QMainWindow):
         self.set_theme(self.theme_mode, persist=False)
         self._restore()
         self.show_page("Overview")
-        self.database_session.try_auto_connect()
 
     # Navigation: (section label, page keys). Keys are the page names used
     # everywhere (tests, show_page, --page); labels are what the rail shows.

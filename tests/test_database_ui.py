@@ -21,10 +21,11 @@ from long_core_gui.domain import QueuePlan
 from long_core_gui.domain.models import HomingPolicy, TreatmentOrder
 from long_core_gui.infrastructure import ApplicationConfig
 from long_core_gui.infrastructure.config import IrmDatabaseSettings
-from long_core_gui.infrastructure.irm_database import PASSWORD_ENV, open_simulated, simulated_rows
+from long_core_gui.infrastructure.irm_database import open_simulated, simulated_rows
 from long_core_gui.services import WorkspaceRepository
 from long_core_gui.ui.database_page import DatabasePage
-from long_core_gui.ui.database_session import LAST_USER_SETTING_KEY
+from long_core_gui.ui.database_login import Credentials, SignInDialog
+from long_core_gui.ui.database_session import LAST_LOGIN_SETTING_KEY, LAST_USER_SETTING_KEY, sign_in_problem
 from long_core_gui.ui.main_window import MainWindow
 from long_core_gui.ui.pages import QueuePage
 from test_run_engine import pump_until
@@ -38,7 +39,7 @@ class DatabaseWorkflowTests(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
         os.environ.pop("LONG_CORE_HARDWARE", None)
-        os.environ.pop(PASSWORD_ENV, None)
+        os.environ.pop("LONG_CORE_IRMDB_PASSWORD", None)
 
         self.temp = tempfile.TemporaryDirectory()
         self.repo = WorkspaceRepository(Path(self.temp.name) / "data")
@@ -251,36 +252,121 @@ class DatabaseWorkflowTests(unittest.TestCase):
         self.assertEqual(first.discrete.positions_mm, (0.0, 10.0, 20.0, 30.0, 40.0, 50.0))
         self.assertEqual(second.treatment_value, 0.0)
 
-    def test_auto_connect_uses_env_password_and_last_user_and_handles_failure(self):
-        self.ui_settings.setValue(LAST_USER_SETTING_KEY, "demo")
+    def sign_in(self, page, login="demo", password="pw-1", remember=True, opened=None, error=None):
+        """Sign in to the "IRM database" through a page, with open_odbc faked."""
+        seen = [] if opened is None else opened
+
+        def fake_open(settings, password_):
+            seen.append((settings.user, password_))
+            if error:
+                raise RuntimeError(error)
+            practice = open_simulated()
+            practice.simulated = False  # looks like the lab database to the app
+            practice.description = "DSN=irmdb"
+            return practice
+
+        module = "long_core_gui.ui.pages" if page is self.queue else "long_core_gui.ui.database_page"
+        asked = []
+
+        def prompt(suggested, target):
+            asked.append(suggested)
+            return Credentials(login, password, remember) if login is not None else None
+
+        with patch(f"{module}.ask_credentials", return_value=prompt),                 patch("long_core_gui.ui.database_session.open_odbc", side_effect=fake_open):
+            if page is self.queue:
+                self.queue.db_source.setCurrentIndex(self.queue.db_source.findData("live"))
+            else:
+                self.db_page.source.set_value("live")
+            page.connect_database()
+            pump_until(lambda: not self.session.busy)
+        return seen, asked
+
+    def test_each_person_signs_in_with_their_own_login(self):
+        self.assertEqual(self.queue.connect_button.text(), "Connect")
+        opened, asked = self.sign_in(self.queue, "demo_student", "s3cret")
+        self.assertEqual(opened, [("demo_student", "s3cret")])
+        self.assertTrue(self.session.connected)
+        self.assertEqual(self.session.login, "demo_student")
+        # The person signing in is shown, and their own specimens are picked.
+        self.assertEqual(self.queue.db_chip.text(), "IRM database: demo_student")
+        pump_until(lambda: not self.session.busy)
+        self.assertEqual(self.session.user, "demo_student")
+        self.assertEqual(self.queue.disconnect_button.text(), "Sign out")
+        # The password is not kept anywhere in the session or saved settings.
+        self.assertNotIn("s3cret", repr(vars(self.session)))
         self.ui_settings.sync()
+        saved = {key: self.ui_settings.value(key) for key in self.ui_settings.allKeys()}
+        self.assertNotIn("s3cret", repr(saved))
+        self.assertEqual(saved.get(LAST_LOGIN_SETTING_KEY), "demo_student")
 
-        # Success: auto-connects in background and chooses saved last user.
-        with patch.dict(os.environ, {PASSWORD_ENV: "secret"}), \
-                patch("long_core_gui.ui.database_session.open_odbc", side_effect=lambda *_a, **_k: open_simulated()):
-            win = MainWindow(ApplicationConfig(), self.repo, logging.getLogger("test_auto_ok"), settings=self.ui_settings)
+        # Signing out forgets the login; the next person gets the remembered user name.
+        self.queue.disconnect_database()
+        self.assertFalse(self.session.connected)
+        self.assertEqual(self.session.login, "")
+        self.assertEqual(self.queue.connect_button.text(), "Sign in...")
+        opened, asked = self.sign_in(self.queue, "teaching", "other-pw", remember=False)
+        self.assertEqual(asked, ["demo_student"])
+        self.assertEqual(opened, [("teaching", "other-pw")])
+        self.assertEqual(self.session.login, "teaching")
+        self.assertIsNone(self.ui_settings.value(LAST_LOGIN_SETTING_KEY))
+
+    def test_login_without_a_matching_owner_leaves_the_user_to_choose(self):
+        self.sign_in(self.queue, "IRM", "pw")
+        self.assertTrue(self.session.connected)
+        self.assertEqual(self.session.user, "")
+        self.assertIn("Signed in as IRM", self.session.last_message)
+
+    def test_cancelled_sign_in_does_not_connect(self):
+        opened, asked = self.sign_in(self.db_page, login=None)
+        self.assertEqual(opened, [])
+        self.assertEqual(len(asked), 1)
+        self.assertFalse(self.session.connected)
+        self.assertFalse(self.session.busy)
+
+    def test_failed_sign_in_says_who_and_why(self):
+        self.window.show_page("Database")
+        self.sign_in(self.db_page, "demo", "wrong", error="Access denied for user 'demo'")
+        self.assertFalse(self.session.connected)
+        self.assertEqual(self.session.login, "")
+        self.assertIn("Could not sign in as demo: the user name or password was not accepted.", self.db_page.message.text())
+        # The typed user name is suggested again, the password is not kept.
+        _, asked = self.sign_in(self.db_page, login=None)
+        self.assertEqual(asked, ["demo"])
+
+    def test_no_sign_in_at_start_even_with_the_old_password_variable(self):
+        self.ui_settings.setValue(LAST_USER_SETTING_KEY, "demo")
+        with patch.dict(os.environ, {"LONG_CORE_IRMDB_PASSWORD": "secret"}),                 patch("long_core_gui.ui.database_session.open_odbc") as opened:
+            win = MainWindow(ApplicationConfig(), self.repo, logging.getLogger("test_no_auto"), settings=self.ui_settings)
             try:
-                pump_until(lambda: not win.database_session.busy and win.database_session.user == "demo")
-                self.assertTrue(win.database_session.connected)
-                self.assertEqual(win.database_session.user, "demo")
-                self.assertEqual(len(win.database_session.specimens), 6)
-            finally:
-                win.close()
-                win.deleteLater()
                 APP.processEvents()
-
-        # Failure: plain error message, no crash, no modal.
-        with patch.dict(os.environ, {PASSWORD_ENV: "secret"}), \
-                patch("long_core_gui.ui.database_session.open_odbc", side_effect=RuntimeError("server unreachable")):
-            win = MainWindow(ApplicationConfig(), self.repo, logging.getLogger("test_auto_fail"), settings=self.ui_settings)
-            try:
-                pump_until(lambda: not win.database_session.busy)
                 self.assertFalse(win.database_session.connected)
-                self.assertIn("Could not connect: server unreachable", win.database_session.last_message)
+                self.assertFalse(win.database_session.busy)
+                opened.assert_not_called()
             finally:
                 win.close()
                 win.deleteLater()
                 APP.processEvents()
+
+    def test_sign_in_problems_are_said_in_plain_words(self):
+        self.assertIn("not accepted", sign_in_problem("('28000', \"[MySQL] Access denied for user 'x'\")"))
+        self.assertIn("could not be reached", sign_in_problem("Can't connect to MySQL server on 'host' (10060)"))
+        self.assertIn("not set up", sign_in_problem("[IM002] Data source name not found"))
+        self.assertEqual(sign_in_problem("something else"), "something else")
+
+    def test_sign_in_dialog_needs_both_fields_and_hides_the_password(self):
+        dialog = SignInDialog("", "DSN=irmdb", self.window)
+        self.assertFalse(dialog.sign_in_button.isEnabled())
+        dialog.login.setText("demo")
+        self.assertFalse(dialog.sign_in_button.isEnabled())
+        dialog.password.setText("pw")
+        self.assertTrue(dialog.sign_in_button.isEnabled())
+        self.assertEqual(dialog.password.echoMode(), dialog.password.EchoMode.Password)
+        dialog.show_password.setChecked(True)
+        self.assertEqual(dialog.password.echoMode(), dialog.password.EchoMode.Normal)
+        credentials = dialog.credentials()
+        self.assertEqual((credentials.login, credentials.password), ("demo", "pw"))
+        self.assertNotIn("pw", repr(credentials).replace("password", ""))
+        dialog.deleteLater()
 
     # ---------------------------------------------- database page: results
 
@@ -363,13 +449,9 @@ class DatabaseWorkflowTests(unittest.TestCase):
 
     def test_live_connect_without_driver_reports_in_words(self):
         self.window.show_page("Database")
-        self.db_page.source.set_value("live")
-        with patch.dict(os.environ, {PASSWORD_ENV: "pw"}), \
-                patch("long_core_gui.ui.database_session.open_odbc", side_effect=RuntimeError("driver missing")):
-            self.db_page.connect_database()
-            pump_until(lambda: not self.session.busy)
+        self.sign_in(self.db_page, "demo", "pw", error="driver missing")
         self.assertFalse(self.session.connected)
-        self.assertIn("Could not connect: driver missing", self.db_page.message.text())
+        self.assertIn("Could not sign in as demo: driver missing", self.db_page.message.text())
 
     def test_close_blocked_while_session_busy_and_disconnects_on_close(self):
         self.connect()
