@@ -293,6 +293,10 @@ class CommissioningPage(QWidget):
         if self.busy:
             return
         if self._track is None:
+            motor_test = self.window.pages.get("Motor test") if hasattr(self.window, "pages") else None
+            if motor_test is not None and motor_test.is_open:
+                self.track_result.setText("Disconnect the Motor test page first; one motor session at a time.")
+                return
             profile = self._profile_for(Subsystem.TRACK)
             if self.window.config.hardware_enabled and hardware_access_enabled():
                 if not profile.port or profile.port.upper() != TRACK_PORT:
