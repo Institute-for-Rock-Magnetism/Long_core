@@ -8,7 +8,7 @@ from typing import Callable
 from ..domain import Action, ActionOpcode, Axis, DAQType, MoveTarget
 from ..domain.twin import (
     TRACK_POLL_INTERVAL, CoilState, Provenance, SquidAxisState, SquidState,
-    StationKind, TrackSample, cm_to_steps,
+    StationKind, TrackSample, cm_to_steps, steps_to_cm,
 )
 from .twin_feed import InstrumentStateStore
 
@@ -40,6 +40,14 @@ class SimulatedInstrument:
         self.squid = SquidState(x=axis, y=axis, z=axis, provenance=_SIM)
         self._holding = False
         self._coils: dict[str, CoilState] = {}
+        self._tray_loaded = False
+        # The simulated tray stays where the previous simulated run, homing or
+        # click-to-move left it, and keeps its home reference.
+        previous = store.snapshot().simulated_track
+        if previous.source == "run-sim" and previous.last is not None and previous.last.position_steps is not None:
+            steps = previous.last.position_steps
+            self.position_cm = steps_to_cm(steps, self.geometry)
+            self.track = replace(self.track, position_steps=steps, homed=previous.last.homed)
 
     def begin(self) -> None:
         self._publish_track(reset=True)
@@ -67,6 +75,9 @@ class SimulatedInstrument:
             self._publish_track()
 
     def finish(self) -> None:
+        if self._tray_loaded:
+            self._tray_loaded = False
+            self.store.publish_tray((), None)
         if self.track.moving:
             self._publish_track(
                 event="stopped", moving=False, direction=0, target_steps=None, remaining_steps=0,
@@ -134,7 +145,7 @@ class SimulatedInstrument:
     ) -> bool:
         """Expand the non-DAQ portion of an action before the worker resumes."""
         if action.opcode is ActionOpcode.MOVE:
-            return self._execute_move(action.move_target, next_action)
+            return self._execute_move(action, next_action)
         if action.opcode is ActionOpcode.DG:
             bias = next_action if self._arm_follows(action, next_action) else None
             return self._degauss(action.axis, action.value, bias)
@@ -147,6 +158,8 @@ class SimulatedInstrument:
             return self._degauss(af_axis, None, action)
         if action.opcode is ActionOpcode.IRM:
             return self._irm(action.value)
+        if action.opcode is ActionOpcode.SAVE and self._tray_loaded:
+            self.store.publish_tray(active_holder=None)
         labels = {
             ActionOpcode.FURNACE: ("FURNANCE", "Furnace"),
             ActionOpcode.PAUSE: ("Pause", "Pause"),
@@ -156,18 +169,33 @@ class SimulatedInstrument:
         self.phase(*labels[action.opcode])
         return True
 
-    def _execute_move(self, target: MoveTarget, next_action: Action | None) -> bool:
+    def _execute_move(self, action: Action, next_action: Action | None) -> bool:
         geometry = self.geometry
+        target = action.move_target
+        parameters = action.parameters
+        velocity = parameters.get("velocity_cm_s")
+        if "tray" in parameters and target is MoveTarget.LOAD:
+            self._tray_loaded = True
+            self.store.publish_tray(parameters["tray"], None)
         if target is MoveTarget.HOME:
             self.phase("MOVE TO HOME", "Looking for Home Switch")
-            return self._move_done(geometry.reference_cm, geometry.load_unload_velocity_cm_s, home=True)
+            return self._move_done(geometry.reference_cm, velocity or geometry.load_unload_velocity_cm_s, home=True)
+        if "reference_cm" in parameters:
+            # Click-to-move or a tray holder: the tray reference goes to a fixed track position.
+            holder = parameters.get("holder")
+            if holder is not None and self._tray_loaded:
+                self.store.publish_tray(active_holder=holder)
+            # LabVIEW's status text; the twin shows the holder from active_holder.
+            self.phase("MOVE TO POS x", "Moving to next sample position")
+            default = geometry.sensor_velocity_cm_s if target is MoveTarget.MEASURE else geometry.load_unload_velocity_cm_s
+            return self._move_done(float(parameters["reference_cm"]), velocity or default)
         if target is MoveTarget.MEASURE:
             self.phase("MOVE TO POS x", "Moving to next sample position")
             sensor = StationKind.MS if next_action and next_action.opcode is ActionOpcode.MS_DAQ else StationKind.SQUID
-            return self._move_done(self._station(sensor), geometry.sensor_velocity_cm_s)
+            return self._move_done(self._station(sensor), velocity or geometry.sensor_velocity_cm_s)
         self.phase("MOVE TO UNLOAD" if target is MoveTarget.UNLOAD else "MOVE TO POS x",
                    "Moving to the Load/Unload position")
-        return self._move_done(self._station(StationKind.LOAD_UNLOAD), geometry.load_unload_velocity_cm_s)
+        return self._move_done(self._station(StationKind.LOAD_UNLOAD), velocity or geometry.load_unload_velocity_cm_s)
 
     def _set_squid(self, **changes) -> None:
         self.squid = replace(self.squid, t=monotonic(), **changes)
