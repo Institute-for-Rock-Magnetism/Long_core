@@ -26,6 +26,7 @@ from ..infrastructure.error_codes import LegacyErrorCatalog
 from ..infrastructure.irm_database import Specimen
 from ..infrastructure.legacy_settings import LegacySettings
 from ..services.irm_database import fill_from_specimen, specimen_matches, specimen_to_sample
+from .database_login import ask_credentials
 from .database_session import (
     LIVE,
     SIMULATED,
@@ -830,9 +831,6 @@ class QueuePage(QWidget):
 
     # ------------------------------------------------------- database strip
 
-    def _prompt_password(self, title: str, prompt: str) -> tuple[str, bool]:
-        return QInputDialog.getText(self, title, prompt, QLineEdit.EchoMode.Password)
-
     def _on_source_changed(self) -> None:
         source = self.db_source.currentData()
         if source:
@@ -841,7 +839,7 @@ class QueuePage(QWidget):
     def connect_database(self) -> None:
         self._last_action_status = None
         source = self.db_source.currentData() or SIMULATED
-        self.session.connect(source, password_prompt=self._prompt_password)
+        self.session.connect(source, credentials_prompt=ask_credentials(self))
 
     def disconnect_database(self) -> None:
         self._last_action_status = None
@@ -931,8 +929,11 @@ class QueuePage(QWidget):
         self.db_source.setVisible(not connected)
         self.db_source.setEnabled(not connected and not busy and not running)
 
+        live = (self.db_source.currentData() or SIMULATED) == LIVE
+        self.connect_button.setText("Sign in..." if live else "Connect")
         self.connect_button.setVisible(not connected)
         self.connect_button.setEnabled(not busy and not running)
+        self.disconnect_button.setText("Sign out" if connected and not self.session.is_simulated else "Disconnect")
         self.disconnect_button.setVisible(connected)
         self.disconnect_button.setEnabled(not busy and not running)
 

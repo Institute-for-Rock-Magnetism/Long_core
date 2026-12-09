@@ -88,8 +88,8 @@ class IrmDatabaseSettings:
     ``get_usernames.vi`` and ``get_specimens.vi`` open the connection with
     ``DB Tools Open Connec (String)`` using the constants ``irmdb`` (ODBC data
     source), ``user`` (login); see reconstructions/IRM_DATABASE_REVERSE_ENGINEERING.md.
-    The password is never stored here: it is typed at connect time or read from
-    the ``LONG_CORE_IRMDB_PASSWORD`` environment variable.
+    ``user`` is only the user name suggested at sign-in: each person signs in
+    with their own login, and the password is typed then and never stored.
 
     The results table follows ``rem_prop_table.vi``, whose VI is not in the
     recovered source; its name is unverified, so writing stays off until an

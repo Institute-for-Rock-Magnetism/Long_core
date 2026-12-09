@@ -67,8 +67,9 @@ live in the local `irmdb` ODBC data source and are not recorded here.
   sample measurement and position, and a local log that prevents double writes.
 - `long_core_gui/ui/database_page.py`: the Database page.
 - `IrmDatabaseSettings` in `infrastructure/config.py`: data source `DSN=irmdb`,
-  login `user`. The password is never stored; it is typed at connect time or
-  read from `LONG_CORE_IRMDB_PASSWORD`. Writing to the IRM database is off by
+  suggested login `user`. Each person signs in with their own database user
+  name and password (sign-in dialog); the password is never stored or read
+  from the environment. Writing to the IRM database is off by
   default, and results from simulated runs are never written to it.
 
 ## Before writing to the live database

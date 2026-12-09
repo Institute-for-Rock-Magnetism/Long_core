@@ -19,8 +19,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..infrastructure.config import IrmDatabaseSettings
-from ..infrastructure.irm_database import PASSWORD_ENV, REM_PROP_COLUMNS, IrmDatabase, Specimen
+from ..infrastructure.irm_database import REM_PROP_COLUMNS, IrmDatabase, Specimen
 from ..services.irm_database import DatabaseLog, RemPropRow, rem_prop_rows
+from .database_login import ask_credentials
 from .database_session import LIVE, SIMULATED
 from .dock_layout import LAYOUT_VERSION, DockArea, settings_for
 from .widgets import (
@@ -80,16 +81,16 @@ class ConnectionDialog(QDialog):
         self.ask = QCheckBox("Offer to log results when a run finishes")
         self.ask.setChecked(settings.ask_after_run)
         form.addRow("Connection", self.connection)
-        form.addRow("Login", self.user)
+        self.user.setToolTip("User name suggested when someone signs in; each person can type their own.")
+        form.addRow("Suggested user name", self.user)
         form.addRow("Results table", self.table)
         form.addRow("Instrument code", self.instrument)
         layout.addLayout(form)
         layout.addWidget(self.writes)
         layout.addWidget(self.ask)
         layout.addWidget(_muted(
-            f"The password is asked for when you connect and is kept only for this session. "
-            f"To skip typing it, set the {PASSWORD_ENV} environment variable. Simulated runs are never "
-            "written to the IRM database."
+            "Each person signs in with their own database user name and password when they connect. "
+            "The password is never saved. Simulated runs are never written to the IRM database."
         ))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -343,8 +344,10 @@ class DatabasePage(QWidget):
     def refresh(self) -> None:
         connected = self.session.connected
         busy = self.session.busy
+        self.connect_button.setText("Sign in..." if self.source.value() == LIVE else "Connect")
         self.connect_button.setVisible(not connected)
         self.connect_button.setEnabled(not busy)
+        self.disconnect_button.setText("Sign out" if connected and not self.session.is_simulated else "Disconnect")
         self.disconnect_button.setVisible(connected)
         self.disconnect_button.setEnabled(not busy)
         self.source.set_value(self.session.source)
@@ -383,9 +386,6 @@ class DatabasePage(QWidget):
 
     # ------------------------------------------------------------ connection
 
-    def _prompt_password(self, title: str, prompt: str) -> tuple[str, bool]:
-        return QInputDialog.getText(self, title, prompt, QLineEdit.EchoMode.Password)
-
     def edit_settings(self) -> None:
         dialog = ConnectionDialog(self.settings, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -401,7 +401,7 @@ class DatabasePage(QWidget):
 
     def connect_database(self) -> None:
         self._local_status = None
-        self.session.connect(self.source.value(), password_prompt=self._prompt_password)
+        self.session.connect(self.source.value(), credentials_prompt=ask_credentials(self))
 
     def disconnect_database(self) -> None:
         self._local_status = None

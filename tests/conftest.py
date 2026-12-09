@@ -1,8 +1,9 @@
 """Test-wide guards: the suite never reaches real hardware or the IRM database.
 
-The app connects to the IRM database at start-up when LONG_CORE_IRMDB_PASSWORD
-is set, and that variable may be set for the operator's Windows account. These
-guards run before any test module is imported.
+Each person signs in to the IRM database in a dialog; LONG_CORE_IRMDB_PASSWORD
+(an older shared-password setup) may still be set on the operator's Windows
+account and is cleared anyway. These guards run before any test module is
+imported.
 """
 
 from __future__ import annotations
