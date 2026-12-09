@@ -185,8 +185,8 @@ class SimulatedInstrument:
             holder = parameters.get("holder")
             if holder is not None and self._tray_loaded:
                 self.store.publish_tray(active_holder=holder)
-            self.phase("MOVE TO POS x", f"Moving holder {holder} to the SQUID" if holder is not None
-                       else "Moving to next sample position")
+            # LabVIEW's status text; the twin shows the holder from active_holder.
+            self.phase("MOVE TO POS x", "Moving to next sample position")
             default = geometry.sensor_velocity_cm_s if target is MoveTarget.MEASURE else geometry.load_unload_velocity_cm_s
             return self._move_done(float(parameters["reference_cm"]), velocity or default)
         if target is MoveTarget.MEASURE:
