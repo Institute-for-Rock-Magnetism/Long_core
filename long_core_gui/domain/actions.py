@@ -23,6 +23,8 @@ from .models import (
     _check_unknown,
     _enum_value,
 )
+from .tray import is_tray_run, validate_tray
+from .twin import StationKind, TrackGeometry
 
 
 @dataclass(frozen=True)
@@ -122,11 +124,42 @@ class Action:
 
 
 class ActionBuilder:
-    """Build an auditable semantic action list without hardware assumptions."""
+    """Build an auditable semantic action list without hardware assumptions.
 
-    def build(self, plan: QueuePlan) -> tuple[Action, ...]:
+    U-channel (Continuous) steps and Discrete steps without a holder build one
+    queue line each: Load, treatment and measurement in the step's order, Save,
+    Unload.
+
+    A plan with any holder set is a tray run (``build_tray``): every step must
+    be a Discrete step in its own holder (see ``validate_tray``). The tray is
+    loaded once; for each holder in holder order the tray reference moves so
+    the holder centre is under the SQUID (MOVE Measure with ``holder`` and
+    ``reference_cm``), the SQUID takes BACKGROUND then SAMPLE at the holder
+    centre, and the step is saved; the tray is unloaded once at the end. The
+    shared treatment runs once for the whole tray, before the first holder or
+    after the last one, because the tray passes through the coil as one piece.
+
+    Discrete DAQ order (BACKGROUND + SAMPLE, no LEADER/TRAILER): LabVIEW's
+    ``Build Position Array.vi`` takes the discrete holder geometry (``Center
+    Offset``, ``Center Separation``, ``Max # of Discrete Samples``) together
+    with ``Ignore Leader/Trailer (T)`` (reconstructions/html_reports/
+    Case_Control.txt:1080-1227), and the engine skips the Leader/Trailer DAQs
+    when that flag is set (docs/DIGITAL_TWIN_LABVIEW_EVIDENCE.md section 3,
+    step 2). Leader and trailer are the empty tray ahead of and behind a
+    u-channel core (``Leader length`` 9 cm and ``Trailer length`` 15 cm in
+    ``Tray data.vi``, GLOBALS_REVERSE_ENGINEERING.md); a cup tray has no
+    core ends to correct, so a holder is measured as Bkgnd #1 then Sample at
+    the holder centre. The flag's value for discrete runs is inferred (the
+    diagram constant is not legible), so this is a reconstruction, not a
+    recovered constant.
+    """
+
+    def build(self, plan: QueuePlan, geometry: TrackGeometry | None = None) -> tuple[Action, ...]:
         if not isinstance(plan, QueuePlan):
             raise DomainValidationError({"plan": "must be QueuePlan"})
+        self._refuse_susceptibility(plan.steps)
+        if is_tray_run(plan.steps):
+            return self.build_tray(plan, geometry)
         actions: list[Action] = []
         if plan.homing is HomingPolicy.EVERY_QUEUE:
             actions.append(self._move(MoveTarget.HOME, None, "queue home"))
@@ -142,24 +175,95 @@ class ActionBuilder:
             else:
                 actions.extend(self._measurement(step))
                 actions.extend(self._treatment(step))
-            actions.append(
-                Action(
-                    ActionOpcode.SAVE,
-                    sample_id=step.sample.sample_id,
-                    purpose="save run",
-                    parameters={
-                        "run_number": run_number,
-                        "measurement_type": step.measurement_type.value,
-                        "treatment_type": step.treatment_type.value,
-                        "treatment_order": step.treatment_order.value,
-                    },
-                )
-            )
+            actions.append(self._save(step, run_number))
             actions.append(
                 self._move(MoveTarget.UNLOAD, step.sample.sample_id, "unload")
             )
         actions.append(Action(ActionOpcode.DONE, purpose="queue complete"))
         return tuple(actions)
+
+    def build_tray(self, plan: QueuePlan, geometry: TrackGeometry | None = None) -> tuple[Action, ...]:
+        """Build a tray run; see the class docstring for the order."""
+        if not isinstance(plan, QueuePlan):
+            raise DomainValidationError({"plan": "must be QueuePlan"})
+        self._refuse_susceptibility(plan.steps)
+        geometry = geometry or TrackGeometry()
+        steps = validate_tray(plan.steps, geometry)
+        contents = [[step.holder, step.sample.sample_id] for step in steps]
+        actions: list[Action] = []
+        # One tray is one load, so both homing policies home once, before it.
+        if plan.homing is HomingPolicy.EVERY_QUEUE:
+            actions.append(self._move(MoveTarget.HOME, None, "queue home"))
+        elif plan.homing is HomingPolicy.EVERY_RUN:
+            actions.append(self._move(MoveTarget.HOME, None, "run home"))
+        actions.append(Action(
+            ActionOpcode.MOVE, purpose="load tray", move_target=MoveTarget.LOAD,
+            parameters={"tray": contents},
+        ))
+        shared = steps[0]
+        before = shared.treatment_order is TreatmentOrder.BEFORE_MEASUREMENT
+        tray_treatment = self._treatment(shared, tray=contents)
+        if before:
+            actions.extend(tray_treatment)
+        for run_number, step in enumerate(steps, start=1):
+            actions.extend(self._holder_measurement(step, geometry))
+            actions.append(self._save(step, run_number, holder=step.holder))
+        if not before:
+            actions.extend(tray_treatment)
+        actions.append(Action(
+            ActionOpcode.MOVE, purpose="unload tray", move_target=MoveTarget.UNLOAD,
+            parameters={"tray": contents},
+        ))
+        actions.append(Action(ActionOpcode.DONE, purpose="queue complete"))
+        return tuple(actions)
+
+    @staticmethod
+    def _refuse_susceptibility(steps) -> None:
+        names = [step.sample.sample_id for step in steps
+                 if step.measurement_type is MeasurementType.MAGNETIC_SUSCEPTIBILITY]
+        if names:
+            raise DomainValidationError({"measurement_type": (
+                f"this instrument has no magnetic susceptibility meter; measure {', '.join(names)} "
+                "with Magnetic Moment or None"
+            )})
+
+    def _holder_measurement(self, step: QueueStep, geometry: TrackGeometry) -> list[Action]:
+        sample_id = step.sample.sample_id
+        holder = step.holder
+        reference_cm = round(geometry.reference_for_holder(holder, StationKind.SQUID), 6)
+        centre_mm = round(geometry.holder_center_cm(holder) * 10.0, 6)
+        actions = [Action(
+            ActionOpcode.MOVE, sample_id=sample_id, purpose=f"holder {holder} to SQUID",
+            move_target=MoveTarget.MEASURE,
+            parameters={"holder": holder, "reference_cm": reference_cm, "position_mm": centre_mm},
+        )]
+        if step.measurement_type is MeasurementType.NONE:
+            return actions
+        parameters = self._measurement_parameters(step)
+        # The step's own positions do not apply on the tray: the holder centre does.
+        parameters.pop("positions_mm", None)
+        parameters["holder"] = holder
+        for daq_type in (DAQType.BACKGROUND, DAQType.SAMPLE):
+            daq_parameters = dict(parameters)
+            if daq_type is DAQType.SAMPLE:
+                daq_parameters["positions_mm"] = [centre_mm]
+            actions.append(Action(
+                ActionOpcode.SQUID_DAQ, sample_id=sample_id, purpose=f"SQUID {daq_type.value.lower()}",
+                axis=Axis.XYZ, daq_type=daq_type, parameters=daq_parameters,
+            ))
+        return actions
+
+    @staticmethod
+    def _save(step: QueueStep, run_number: int, holder: int | None = None) -> Action:
+        parameters = {
+            "run_number": run_number,
+            "measurement_type": step.measurement_type.value,
+            "treatment_type": step.treatment_type.value,
+            "treatment_order": step.treatment_order.value,
+        }
+        if holder is not None:
+            parameters["holder"] = holder
+        return Action(ActionOpcode.SAVE, sample_id=step.sample.sample_id, purpose="save run", parameters=parameters)
 
     @staticmethod
     def _move(target: MoveTarget, sample_id: str | None, purpose: str) -> Action:
@@ -176,34 +280,18 @@ class ActionBuilder:
         sample_id = step.sample.sample_id
         actions = [self._move(MoveTarget.MEASURE, sample_id, "position for DAQ")]
         parameters = self._measurement_parameters(step)
-        if step.measurement_type is MeasurementType.MAGNETIC_MOMENT:
-            for daq_type in (
-                DAQType.BACKGROUND,
-                DAQType.LEADER,
-                DAQType.SAMPLE,
-                DAQType.TRAILER,
-            ):
-                actions.append(
-                    Action(
-                        ActionOpcode.SQUID_DAQ,
-                        sample_id=sample_id,
-                        purpose=f"SQUID {daq_type.value.lower()}",
-                        axis=Axis.XYZ,
-                        daq_type=daq_type,
-                        parameters=parameters,
-                    )
+        # Magnetic Susceptibility is refused in build(); only SQUID moment remains.
+        for daq_type in (DAQType.BACKGROUND, DAQType.LEADER, DAQType.SAMPLE, DAQType.TRAILER):
+            actions.append(
+                Action(
+                    ActionOpcode.SQUID_DAQ,
+                    sample_id=sample_id,
+                    purpose=f"SQUID {daq_type.value.lower()}",
+                    axis=Axis.XYZ,
+                    daq_type=daq_type,
+                    parameters=parameters,
                 )
-        else:
-            for daq_type in (DAQType.BACKGROUND, DAQType.SAMPLE):
-                actions.append(
-                    Action(
-                        ActionOpcode.MS_DAQ,
-                        sample_id=sample_id,
-                        purpose=f"MS {daq_type.value.lower()}",
-                        daq_type=daq_type,
-                        parameters=parameters,
-                    )
-                )
+            )
         return actions
 
     @staticmethod
@@ -216,9 +304,11 @@ class ActionBuilder:
         return parameters
 
     @staticmethod
-    def _treatment(step: QueueStep) -> list[Action]:
+    def _treatment(step: QueueStep, tray: list | None = None) -> list[Action]:
+        """Treatment actions for one step, or for the whole tray when ``tray`` lists its holders."""
         treatment = step.treatment_type
-        sample_id = step.sample.sample_id
+        sample_id = None if tray is not None else step.sample.sample_id
+        extra = {} if tray is None else {"tray": tray}
         value = step.treatment_value
         if treatment is TreatmentType.NONE:
             return []
@@ -229,7 +319,7 @@ class ActionBuilder:
                     sample_id=sample_id,
                     purpose="operator pause",
                     value=step.pause_seconds,
-                    parameters={"seconds": step.pause_seconds},
+                    parameters={"seconds": step.pause_seconds, **extra},
                 )
             ]
         specs: dict[TreatmentType, tuple[tuple[ActionOpcode, Axis | None], ...]] = {
@@ -256,7 +346,7 @@ class ActionBuilder:
                 purpose=treatment.value,
                 axis=axis,
                 value=value,
-                parameters={"treatment_type": treatment.value},
+                parameters={"treatment_type": treatment.value, **extra},
             )
             for opcode, axis in specs[treatment]
         ]
