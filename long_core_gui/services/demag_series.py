@@ -201,18 +201,6 @@ class PositionSeries:
 
 
 @dataclass(frozen=True)
-class ProfilePoint:
-    """One position of a downcore profile for one step and frame."""
-
-    position_mm: float
-    label: str
-    declination: float | None
-    inclination: float | None
-    intensity: float
-    step: DemagStep
-
-
-@dataclass(frozen=True)
 class SampleSeries:
     sample_id: str
     metadata: SampleMetadata
@@ -275,21 +263,14 @@ class SampleSeries:
             ))
         return PositionSeries(None, f"Mean of {len(self.positions)} positions", tuple(steps))
 
-    def downcore(self, step_number: int, frame: str = SPECIMEN) -> list[ProfilePoint]:
-        """Dec, Inc and intensity per position for one step (positions with a value only)."""
-        points: list[ProfilePoint] = []
+    def positions_at_step(self, step_number: int) -> list[tuple[PositionSeries, DemagStep]]:
+        """Every position (in position order) that has a measurement for one step."""
+        found = []
         for position in self.positions:
-            if position.position_mm is None:
-                continue
             step = position.step(step_number)
-            vector = step.vector(frame) if step else None
-            if vector is None:
-                continue
-            points.append(ProfilePoint(
-                position.position_mm, position.label, vector.declination_deg, vector.inclination_deg,
-                vector.intensity, step,
-            ))
-        return points
+            if step is not None:
+                found.append((position, step))
+        return found
 
 
 def _ratio(value: float, reference: float | None) -> float | None:
@@ -449,6 +430,17 @@ class SeriesBuilder:
     def run_ids(self) -> list[str]:
         """Runs with Sample readings, in the order they first appeared."""
         return list(self._run_ids)
+
+    def planned_steps(self, sample_id: str, run_id: str) -> int:
+        """Magnetic-moment measurements of a sample in a run's queue plan (0 without a plan)."""
+        return sum(
+            1 for step in self._sample_steps(self._plans.get(run_id), sample_id)
+            if step.measurement_type is MeasurementType.MAGNETIC_MOMENT
+        )
+
+    def measured_steps(self, sample_id: str, run_id: str) -> int:
+        """Measurements (DAQ actions with SQUID readings) of a sample so far in a run."""
+        return sum(1 for group in self._groups.get(sample_id, {}).values() if group.run_id == run_id and group.squid)
 
     def reading_count(self, sample_id: str) -> int:
         return self._counts.get(sample_id, 0)

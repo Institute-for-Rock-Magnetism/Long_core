@@ -146,19 +146,23 @@ def test_zijderveld_projection_axes():
     assert ZIJDERVELD_AXES[SPECIMEN][0] == "+X"
 
 
-def test_downcore_profile_for_one_step():
+def test_positions_at_one_step_and_run_progress():
     sample = SampleMetadata(sample_id="A", azimuth_deg=0.0, plunge_deg=0.0)
     plan = plan_of(step(sample, positions=(0.0, 10.0, 20.0)), step(sample, TreatmentType.DEGAUSS_XYZ, 10.0, positions=(0.0, 10.0, 20.0)))
     results = [reading("A", 5, 1.0, 0.0, 0.0, position=p) for p in (0.0, 10.0, 20.0)]
     results += [reading("A", 12, 0.0, 1.0, 1.0, position=p) for p in (0.0, 10.0)]  # aborted before 20 mm
-    series = build_series(results, {RUN: plan})["A"]
+    builder = SeriesBuilder({RUN: plan})
+    builder.sync(results)
+    series = builder.series("A")
     assert series.step_choices() == [(1, Treatment("NRM")), (2, Treatment("AF", 10.0, "mT", "Degauss XYZ"))]
     assert series.latest_step == 2
-    profile = series.downcore(2, GEOGRAPHIC)
-    assert [p.position_mm for p in profile] == [0.0, 10.0]
-    assert profile[0].declination == pytest.approx(90.0) and profile[0].inclination == pytest.approx(45.0)
-    assert profile[0].intensity == pytest.approx(sqrt(2))
-    assert series.downcore(2, TILT_CORRECTED) == []
+    found = series.positions_at_step(2)
+    assert [position.position_mm for position, _ in found] == [0.0, 10.0]
+    geographic = found[0][1].vector(GEOGRAPHIC)
+    assert geographic.declination_deg == pytest.approx(90.0) and geographic.inclination_deg == pytest.approx(45.0)
+    assert found[0][1].vector(TILT_CORRECTED) is None
+    assert (builder.measured_steps("A", RUN), builder.planned_steps("A", RUN)) == (2, 2)
+    assert (builder.measured_steps("A", "other"), builder.planned_steps("A", "other")) == (0, 0)
 
 
 def test_ms_readings_keep_their_place_but_are_not_plotted():

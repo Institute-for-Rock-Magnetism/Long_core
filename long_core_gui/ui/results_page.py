@@ -1,29 +1,33 @@
-"""Results: live paleomagnetic view per sample (equal-area, orthogonal, decay, downcore).
+"""Results: live paleomagnetic view per sample (equal-area, orthogonal, decay, steps).
 
-The RAPID control's result views, laid out side by side: an equal-area net
-and an orthogonal (Zijderveld) plot above, the decay and downcore profile
-below, and the step table on the right. The view follows the running sample
-while a run is active and repaints a few times a second.
+The RAPID control's result views as movable panels: an equal-area net, an
+orthogonal (Zijderveld) plot, the decay plot and the step table. Panels can
+be dragged, tabbed, floated, resized and hidden (Panels menu, Reset layout).
+One step selection is shared by every plot and the table.
+
+While a run is active the page can follow it (Follow run: On), switching to
+the sample being measured; with follow Off the chosen sample stays, its
+plots still update, and other samples show a count of new readings.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QHBoxLayout, QHeaderView, QLabel, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QComboBox, QHBoxLayout, QHeaderView, QLabel, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..services.demag_series import (
     FRAME_HELP, FRAME_LABELS, FRAMES, GEOGRAPHIC, SPECIMEN, TILT_CORRECTED, ZIJDERVELD_AXES, DemagStep,
     PositionSeries, SampleSeries, SeriesBuilder, zijderveld_points,
 )
-from .paleomag_plots import (
-    DecayPlot, DecayPoint, DirectionPoint, DowncorePlot, EqualAreaPlot, OrthoPoint, ProfileValue, ZijderveldPlot,
-)
+from .dock_layout import DockArea, settings_for
+from .paleomag_plots import DecayPlot, DecayPoint, DirectionPoint, EqualAreaPlot, OrthoPoint, ZijderveldPlot
 from .widgets import (
-    PageHeader, SegmentedControl, WorkPanel, chip, configure_table, mono_table_item, set_chip,
+    PageHeader, SegmentedControl, WorkPanel, button, chip, configure_table, mono_table_item, set_chip,
     set_status_pill, status_pill,
 )
 
@@ -32,6 +36,11 @@ if TYPE_CHECKING:
 
 UNIT = "a.u."
 _RUN_STATE_TEXT = {"Completed": "DONE", "Aborted": "ABORTED", "Failed": "FAILED", "Interrupted": "INTERRUPTED"}
+_DOCK_STYLE = """
+QMainWindow#dockArea_results { background: transparent; }
+QDockWidget { font-weight: 600; }
+QDockWidget::title { padding: 6px 10px 2px 10px; background: transparent; }
+"""
 
 
 def _field_label(text: str) -> QLabel:
@@ -62,6 +71,43 @@ def _step_tooltip(step: DemagStep, frame: str) -> str:
     return "\n".join(lines)
 
 
+def _step_row(step: DemagStep, frame: str) -> dict[str, Any]:
+    """The CSV export columns of one plotted step."""
+    vector = step.vector(frame)
+    return {
+        "Step": step.number, "Treatment": step.treatment.label, "Frame": FRAME_LABELS[frame],
+        "Dec": vector.declination_deg if vector else None, "Inc": vector.inclination_deg if vector else None,
+        "M": step.intensity, "M/M0": step.m_over_m0,
+    }
+
+
+def _set_items(combo: QComboBox, items: list[tuple[Any, str]], selected: Any) -> None:
+    """Replace a combo's items only when they changed, and select ``selected`` without signals."""
+    combo.blockSignals(True)
+    current = [(combo.itemData(i), combo.itemText(i)) for i in range(combo.count())]
+    if current != items:
+        combo.clear()
+        for data, text in items:
+            combo.addItem(text, data)
+    index = next((i for i, (data, _) in enumerate(items) if data == selected), 0 if items else -1)
+    combo.setCurrentIndex(index)
+    combo.blockSignals(False)
+
+
+class _TableKeys(QObject):
+    """Esc in the step table clears the selection."""
+
+    def __init__(self, page: "ResultsPage") -> None:
+        super().__init__(page)
+        self.page = page
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.page.select_step(None)
+            return True
+        return False
+
+
 class ResultsPage(QWidget):
     THROTTLE_MS = 250
     HEADERS = ("#", "Treatment", "Dec", "Inc", "M", "M/M0", "N")
@@ -70,19 +116,25 @@ class ResultsPage(QWidget):
         "Inclination (degrees, positive down)", f"Moment ({UNIT})", "Moment relative to the first step",
         "Readings averaged",
     )
+    PANELS = ("equal_area", "orthogonal", "decay", "steps")
 
     def __init__(self, window: "MainWindow") -> None:
         super().__init__()
         self.window = window
         self.builder = SeriesBuilder()
         self._run_builder: SeriesBuilder | None = None
+        self._active_builder = self.builder
         self._runs: list[dict[str, Any]] = []
         self._runs_loaded_for: tuple | None = None
         self._live_run = ""
+        self._follow = True
+        self._follow_note = ""
+        self._sample: str | None = None
+        self._position: float | None = None
+        self._seen: dict[str, int] = {}
         self._preferred_frame = SPECIMEN
-        self._step_key: tuple | None = None
-        self._pos_key: tuple | None = None
         self._stale = True
+        self.selected_step: int | None = None
         self.series: SampleSeries | None = None
         self.shown: PositionSeries | None = None
         self.frame = SPECIMEN
@@ -95,14 +147,17 @@ class ResultsPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
         self.header = PageHeader(
-            "Results",
-            "Directions and demagnetization per sample. Inclination positive down; moment in a.u.",
+            "Results", "Directions and demagnetization per sample. Inclination positive down; moment in a.u.",
         )
+        self.panels_button = button("Panels", "secondary", tooltip="Show or hide panels, or reset their arrangement")
+        self.header.add_action(self.panels_button)
         self.frame_switch = SegmentedControl([(frame, FRAME_LABELS[frame]) for frame in FRAMES], SPECIMEN)
         self.frame_switch.setToolTip("Coordinate system of every plot and the step table")
         self.frame_switch.on_change(self._frame_chosen)
         self.header.add_action(self.frame_switch)
         self.status_pill = self.header.add_chip(status_pill("No data", "none"))
+        self.follow_chip = self.header.add_chip(chip("", "accent"))
+        self.follow_chip.setVisible(False)
         self.summary = self.header.add_chip(chip("No sample readings"))
         self.frame_chip = self.header.add_chip(chip("", "warning"))
         self.frame_chip.setVisible(False)
@@ -111,98 +166,142 @@ class ResultsPage(QWidget):
         root.addWidget(self.header)
 
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(8)
+        toolbar.setSpacing(6)
         self.run_combo = QComboBox()
-        self.run_combo.setMinimumWidth(150)
+        self.run_combo.setMinimumWidth(140)
         self.run_combo.setToolTip("Results of one run, or of every run in this workspace")
         self.sample_combo = QComboBox()
-        self.sample_combo.setMinimumWidth(110)
-        self.sample_combo.setToolTip("Samples with readings, most recently measured first")
+        self.sample_combo.setMinimumWidth(130)
+        self.sample_combo.setToolTip("Samples with readings, most recently measured first; '+N new' counts readings not seen yet")
+        self.previous_button = button("‹", "secondary", tooltip="Previous sample (Ctrl+Left or Page Up)")
+        self.next_button = button("›", "secondary", tooltip="Next sample (Ctrl+Right or Page Down)")
+        for control in (self.previous_button, self.next_button):
+            control.setFixedWidth(32)
+            control.setAccessibleName(control.toolTip().split(" (")[0])
         self.position_combo = QComboBox()
         self.position_combo.setMinimumWidth(110)
-        self.position_combo.setToolTip("All positions: mean of the positions, and the net shows one point per position")
-        self.step_combo = QComboBox()
-        self.step_combo.setMinimumWidth(130)
-        self.step_combo.setToolTip("Step shown downcore (and on the net when all positions are shown)")
-        self.follow = QCheckBox("Follow live sample")
-        self.follow.setToolTip("During a run, show the sample being measured")
-        self.follow.setChecked(True)
-        for text, control, stretch in (
-            ("Run", self.run_combo, 3), ("Sample", self.sample_combo, 2),
-            ("Position", self.position_combo, 2), ("Step", self.step_combo, 2),
-        ):
-            toolbar.addWidget(_field_label(text))
-            toolbar.addWidget(control, stretch)
-            toolbar.addSpacing(4)
-        toolbar.addWidget(self.follow)
+        self.position_combo.setToolTip("All positions: mean of the positions; the net shows one point per position")
+        self.follow_switch = SegmentedControl([("on", "On"), ("off", "Off")], "on")
+        self.follow_switch.setToolTip("On: during a run, show the sample being measured. Off: stay on the sample you chose.")
+        self.follow_switch.on_change(lambda key: self.set_follow(key == "on"))
+        toolbar.addWidget(_field_label("Run"))
+        toolbar.addWidget(self.run_combo, 2)
+        toolbar.addSpacing(6)
+        toolbar.addWidget(_field_label("Sample"))
+        toolbar.addWidget(self.previous_button)
+        toolbar.addWidget(self.sample_combo, 2)
+        toolbar.addWidget(self.next_button)
+        toolbar.addSpacing(6)
+        toolbar.addWidget(_field_label("Position"))
+        toolbar.addWidget(self.position_combo, 2)
+        toolbar.addSpacing(10)
+        toolbar.addWidget(_field_label("Follow run"))
+        toolbar.addWidget(self.follow_switch)
         root.addLayout(toolbar)
 
         self.equal_area = EqualAreaPlot()
         self.zijderveld = ZijderveldPlot()
         self.decay = DecayPlot()
-        self.downcore = DowncorePlot()
-        self.ea_panel = self._panel("Equal area", self.equal_area)
-        self.zij_panel = self._panel("Orthogonal projection", self.zijderveld)
-        self.decay_panel = self._panel("Decay", self.decay)
         self.decay_switch = SegmentedControl([("normalized", "M/M0"), ("moment", "Moment")], "normalized")
         self.decay_switch.setToolTip("Moment relative to the first step (NRM), or the moment itself")
         self.decay_switch.on_change(lambda key: self.decay.set_normalized(key == "normalized"))
-        self.decay_panel.add_header_widget(self.decay_switch)
-        self.down_panel = self._panel("Downcore", self.downcore)
+        self.decay.mode_changed.connect(lambda normalized: self.decay_switch.set_value("normalized" if normalized else "moment"))
 
         self.table = QTableWidget(0, len(self.HEADERS))
         self.table.setHorizontalHeaderLabels(list(self.HEADERS))
         configure_table(self.table, row_height=28, stretch=False, empty_text="No steps for this sample yet")
-        # Number and treatment fit their text; the numeric columns share the rest, so
-        # the table never needs a horizontal scroll bar at the smallest window size.
         header = self.table.horizontalHeader()
         header.setMinimumSectionSize(24)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.table.setStyleSheet("QTableWidget::item { padding: 3px 5px; }")
+        for column in (0, 1, 6):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         for column, tip in enumerate(self.HEADER_TIPS):
             self.table.horizontalHeaderItem(column).setToolTip(tip)
-        self.table_panel = self._panel("Steps", self.table)
-        self.table_chip = self.table_panel.add_header_widget(chip(""))
-        self.table_chip.setVisible(False)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.setStyleSheet("QTableWidget::item { padding: 3px 5px; }")
+        self.table.installEventFilter(_TableKeys(self))
+        self.table_caption = QLabel("")
+        self.table_caption.setObjectName("fieldLabel")
 
-        # Equal-area, orthogonal and decay side by side; downcore and the step table below.
-        top = QSplitter(Qt.Orientation.Horizontal)
-        for panel in (self.ea_panel, self.zij_panel, self.decay_panel):
-            top.addWidget(panel)
-        bottom = QSplitter(Qt.Orientation.Horizontal)
-        bottom.addWidget(self.down_panel)
-        bottom.addWidget(self.table_panel)
-        bottom.setStretchFactor(0, 3)
-        bottom.setStretchFactor(1, 2)
-        self.body = QSplitter(Qt.Orientation.Vertical)
-        self.body.addWidget(top)
-        self.body.addWidget(bottom)
-        self.body.setStretchFactor(0, 1)
-        self.body.setStretchFactor(1, 1)
-        for splitter in (top, bottom, self.body):
-            splitter.setChildrenCollapsible(False)
-        self.table_panel.setMinimumWidth(400)
-        root.addWidget(self.body, 1)
+        self.dock = DockArea("results", settings_for(window))
+        self.dock.setStyleSheet(_DOCK_STYLE)
+        self.dock.add_panel("equal_area", "Equal area", self._card(self.equal_area))
+        self.dock.add_panel("orthogonal", "Orthogonal projection", self._card(self.zijderveld))
+        self.dock.add_panel("decay", "Decay", self._card(self.decay, self.decay_switch))
+        self.dock.add_panel("steps", "Steps", self._card(self.table, self.table_caption, left=True))
+        # Default: equal-area and orthogonal above, decay and the step table below.
+        self.dock.split("equal_area", "orthogonal", "horizontal")
+        self.dock.split("equal_area", "decay", "vertical")
+        self.dock.split("orthogonal", "steps", "vertical")
+        self.dock.set_sizes(["equal_area", "orthogonal"], [1000, 1000], "horizontal")
+        self.dock.set_sizes(["equal_area", "decay"], [1000, 1000], "vertical")
+        self.dock.finish()
+        self.panels_button.setMenu(self.dock.panels_menu(self.panels_button))
+        root.addWidget(self.dock, 1)
 
-        self.run_combo.currentIndexChanged.connect(self._run_chosen)
-        self.sample_combo.activated.connect(lambda _index: self._sample_chosen())
-        self.position_combo.currentIndexChanged.connect(lambda _index: self._render())
-        self.step_combo.currentIndexChanged.connect(lambda _index: self._render())
-        self.follow.toggled.connect(lambda on: on and self.update_view())
-        for plot in (self.equal_area, self.zijderveld, self.decay, self.downcore):
-            plot.hovered.connect(self._hovered)
+        self.run_combo.currentIndexChanged.connect(lambda _index: self.update_view())
+        self.sample_combo.activated.connect(lambda index: self.pick_sample(self.sample_combo.itemData(index)))
+        self.previous_button.clicked.connect(lambda: self.step_sample(-1))
+        self.next_button.clicked.connect(lambda: self.step_sample(1))
+        self.position_combo.currentIndexChanged.connect(self._position_chosen)
+        for plot in (self.equal_area, self.zijderveld, self.decay):
             plot.activated.connect(self._activated)
+            plot.navigate.connect(self.move_selection)
+            plot.clear_requested.connect(lambda: self.select_step(None))
         self.table.currentCellChanged.connect(lambda row, *_: self._row_chosen(row))
+        for keys, delta in (("Ctrl+Left", -1), ("PgUp", -1), ("Ctrl+Right", 1), ("PgDown", 1)):
+            shortcut = QShortcut(QKeySequence(keys), self)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(lambda d=delta: self.step_sample(d))
 
     @staticmethod
-    def _panel(title: str, widget: QWidget) -> WorkPanel:
-        panel = WorkPanel(title, margins=10)
-        panel.body.addWidget(widget, 1)
-        return panel
+    def _card(widget: QWidget, top: QWidget | None = None, *, left: bool = False) -> WorkPanel:
+        card = WorkPanel("", margins=8)
+        if top is not None:
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            if not left:
+                row.addStretch()
+            row.addWidget(top)
+            if left:
+                row.addStretch()
+            card.body.addLayout(row)
+        card.body.addWidget(widget, 1)
+        return card
+
+    # ------------------------------------------------------------ follow
+    @property
+    def follow_live(self) -> bool:
+        return self._follow
+
+    def set_follow(self, on: bool, *, note: str = "") -> None:
+        """Follow the running sample (On) or stay on the operator's sample (Off)."""
+        self._follow = bool(on)
+        self._follow_note = "" if on else note
+        self.follow_switch.set_value("on" if on else "off")
+        if on:
+            self.update_view()  # jump to the live sample
+        else:
+            self._update_follow_chip()
+
+    def pick_sample(self, sample_id: str | None) -> None:
+        """The operator chose a sample: follow turns off so the choice stays."""
+        if not sample_id:
+            return
+        if self._follow:
+            self.set_follow(False, note="picked")
+        if sample_id != self._sample:
+            self._sample = sample_id
+            self.selected_step = None
+        self.update_view()
+
+    def step_sample(self, delta: int) -> None:
+        """Previous (-1) or next (+1) sample in the picker's order."""
+        samples = [self.sample_combo.itemData(i) for i in range(self.sample_combo.count())]
+        if not samples:
+            return
+        index = samples.index(self._sample) if self._sample in samples else 0
+        self.pick_sample(samples[max(0, min(len(samples) - 1, index + delta))])
 
     # ------------------------------------------------------------ refresh
     def refresh(self) -> None:
@@ -240,18 +339,30 @@ class ResultsPage(QWidget):
             plans[str(live.get("run_id"))] = live.get("plan")
         return plans
 
+    def _live(self) -> tuple[str, str] | None:
+        """(sample_id, run_id) of the newest reading of the active run."""
+        engine = self.window.engine
+        latest = self.builder.latest
+        if engine.active and latest and latest[1] == engine.run_id:
+            return latest
+        return None
+
     def update_view(self) -> None:
         self._stale = False
         engine = self.window.engine
         if engine.active and engine.run_id != self._live_run:
             self._live_run = engine.run_id
-            self.follow.blockSignals(True)
-            self.follow.setChecked(True)  # every new run starts by following its sample
-            self.follow.blockSignals(False)
+            self._follow, self._follow_note = True, ""  # every new run starts by following its sample
+            self.follow_switch.set_value("on")
         self._load_runs()
         plans = self._plans()
         self.builder.set_plans(plans)
         self.builder.sync(self.window.results)
+        live = self._live()
+        if self._follow and live and self.run_combo.currentData():
+            self.run_combo.blockSignals(True)
+            self.run_combo.setCurrentIndex(0)  # following needs every run in view
+            self.run_combo.blockSignals(False)
         self._fill_runs()
         run_id = self.run_combo.currentData()
         builder = self.builder
@@ -265,69 +376,56 @@ class ResultsPage(QWidget):
                 record = next((r for r in self._runs if r.get("run_id") == run_id), {})
                 self._run_builder.sync(record.get("results") or [])
             builder = self._run_builder
-        self._fill_samples(builder)
-        sample = self.sample_combo.currentData()
-        self.series = builder.series(sample) if sample else None
-        self._fill_positions_and_steps()
+        self._active_builder = builder
+        self._fill_samples(builder, live)
+        self.series = builder.series(self._sample) if self._sample else None
+        self._fill_positions()
         self._render()
 
     def _fill_runs(self) -> None:
         live = self.window.engine.run_id if self.window.engine.active else ""
-        wanted = [(None, "All runs")] + [(str(r.get("run_id")), _run_label(r, live)) for r in self._runs]
-        current = [(self.run_combo.itemData(i), self.run_combo.itemText(i)) for i in range(self.run_combo.count())]
-        if wanted == current:
-            return
-        selected = self.run_combo.currentData()
-        self.run_combo.blockSignals(True)
-        self.run_combo.clear()
-        for data, text in wanted:
-            self.run_combo.addItem(text, data)
-        self.run_combo.setCurrentIndex(max(0, self.run_combo.findData(selected)))
-        self.run_combo.blockSignals(False)
+        items = [(None, "All runs")] + [(str(r.get("run_id")), _run_label(r, live)) for r in self._runs]
+        _set_items(self.run_combo, items, self.run_combo.currentData())
 
-    def _fill_samples(self, builder: SeriesBuilder) -> None:
+    def _fill_samples(self, builder: SeriesBuilder, live: tuple[str, str] | None) -> None:
         samples = builder.samples()
-        selected = self.sample_combo.currentData()
-        engine = self.window.engine
-        if self.follow.isChecked() and engine.active and builder.latest and builder.latest[1] == engine.run_id:
-            selected = builder.latest[0]
+        active = self.window.engine.active
+        for name in samples:
+            # Readings already there when the page first sees a sample are not "new",
+            # except during a run: then everything after the run started is new.
+            self._seen.setdefault(name, 0 if active else builder.reading_count(name))
+        selected = self._sample
+        if self._follow and live and live[0] in samples and selected != live[0]:
+            selected = live[0]
+            self.selected_step = None
+            self._position = None
         if selected not in samples:
             selected = samples[0] if samples else None
-        current = [self.sample_combo.itemData(i) for i in range(self.sample_combo.count())]
-        self.sample_combo.blockSignals(True)
-        if current != samples:
-            self.sample_combo.clear()
-            for name in samples:
-                self.sample_combo.addItem(name, name)
-        self.sample_combo.setCurrentIndex(max(0, self.sample_combo.findData(selected)) if samples else -1)
+            self.selected_step = None
+        self._sample = selected
+        if selected:
+            self._seen[selected] = builder.reading_count(selected)
+        items = []
+        for name in samples:
+            new = builder.reading_count(name) - self._seen.get(name, 0)
+            items.append((name, f"{name}   +{new} new" if new > 0 and name != selected else name))
+        _set_items(self.sample_combo, items, selected)
         self.sample_combo.setEnabled(bool(samples))
-        self.sample_combo.blockSignals(False)
-        self.follow.setVisible(engine.active)
+        index = samples.index(selected) if selected in samples else -1
+        self.previous_button.setEnabled(index > 0)
+        self.next_button.setEnabled(0 <= index < len(samples) - 1)
 
-    def _fill_positions_and_steps(self) -> None:
+    def new_readings(self, sample_id: str) -> int:
+        """Readings of a sample the operator has not looked at yet."""
+        return max(0, self._active_builder.reading_count(sample_id) - self._seen.get(sample_id, 0))
+
+    def _fill_positions(self) -> None:
         series = self.series
-        positions = [(None, "All positions")] + [(p.position_mm, p.label) for p in (series.positions if series else ())]
-        self._refill(self.position_combo, positions)
-        steps = [(None, "Latest step")] + [
-            (number, f"{number}: {treatment.label}") for number, treatment in (series.step_choices() if series else ())
-        ]
-        self._refill(self.step_combo, steps)
+        if series is None or series.position(self._position) is None:
+            self._position = None
+        items = [(None, "All positions")] + [(p.position_mm, p.label) for p in (series.positions if series else ())]
+        _set_items(self.position_combo, items, self._position)
         self.position_combo.setEnabled(bool(series and len(series.positions) > 1))
-        self.step_combo.setEnabled(bool(series))
-
-    @staticmethod
-    def _refill(combo: QComboBox, items: list[tuple[Any, str]]) -> None:
-        current = [(combo.itemData(i), combo.itemText(i)) for i in range(combo.count())]
-        if current == items:
-            return
-        selected = combo.currentData()
-        combo.blockSignals(True)
-        combo.clear()
-        for data, text in items:
-            combo.addItem(text, data)
-        index = next((i for i, (data, _) in enumerate(items) if data == selected and data is not None), 0)
-        combo.setCurrentIndex(index)
-        combo.blockSignals(False)
 
     # ------------------------------------------------------------- render
     def _effective_frame(self) -> str:
@@ -352,7 +450,8 @@ class ResultsPage(QWidget):
         self.frame_switch.set_value(self.frame)
         if self.frame != self._preferred_frame and series is not None:
             reason = series.frame_reason(self._preferred_frame) or ""
-            set_chip(self.frame_chip, f"Showing {FRAME_LABELS[self.frame].lower()}: {FRAME_LABELS[self._preferred_frame].lower()} {FRAME_HELP.get(reason, '')}", "warning")
+            preferred = FRAME_LABELS[self._preferred_frame].lower()
+            set_chip(self.frame_chip, f"Showing {FRAME_LABELS[self.frame].lower()}: {preferred} {FRAME_HELP.get(reason, '')}", "warning")
             self.frame_chip.setVisible(True)
         else:
             self.frame_chip.setVisible(False)
@@ -360,29 +459,24 @@ class ResultsPage(QWidget):
         set_chip(self.note_chip, note)
         self.note_chip.setVisible(bool(note))
         self._update_status()
+        self._update_follow_chip()
 
-        position = self.position_combo.currentData()
-        all_positions = position is None
         if series is None:
             self.shown = None
-        elif all_positions:
+        elif self._position is None:
             self.shown = series.mean_series()
         else:
-            self.shown = series.position(position)
-        step_number = self.step_combo.currentData()
-        if step_number is None and series is not None:
-            step_number = series.latest_step
-        self._pos_key = None if all_positions else ("pos", position)
-
+            self.shown = series.position(self._position)
+        if self.shown is not None and self.selected_step not in {s.number for s in self.shown.steps}:
+            self.selected_step = None
         empty = "No sample readings yet. Run a queue to see results here." if not self.builder.samples() else "No measurements for this sample yet"
-        for plot in (self.equal_area, self.zijderveld, self.decay, self.downcore):
+        for plot in (self.equal_area, self.zijderveld, self.decay):
             plot.set_empty_text(empty)
-        self._render_equal_area(series, all_positions, step_number)
+        self._render_equal_area()
         self._render_zijderveld()
         self._render_decay()
-        self._render_downcore(series, step_number)
         self._render_table()
-        self._apply_highlight(self._step_key, self._pos_key)
+        self._render_selection()
 
     def _update_status(self) -> None:
         series = self.series
@@ -405,26 +499,53 @@ class ResultsPage(QWidget):
         mode = f"{series.mode.lower()}, " if series.mode else ""
         set_chip(self.summary, f"{mode}{steps} step{'s' if steps != 1 else ''}, {positions} position{'s' if positions != 1 else ''}, {series.reading_count} readings")
 
-    def _render_equal_area(self, series: SampleSeries | None, all_positions: bool, step_number: int | None) -> None:
-        frame = self.frame
-        if series is not None and all_positions and len(series.positions) > 1:
-            profile = series.downcore(step_number, frame) if step_number is not None else []
-            points = [
-                DirectionPoint(("pos", p.position_mm), p.declination, p.inclination, "",
-                               f"{p.label}\n" + _step_tooltip(p.step, frame))
-                for p in profile if p.declination is not None
-            ]
+    def _update_follow_chip(self) -> None:
+        live = self._live()
+        if self._follow:
+            if not self.window.engine.active:
+                self.follow_chip.setVisible(False)
+                return
+            if live:
+                sample, run_id = live
+                done = self.builder.measured_steps(sample, run_id)
+                planned = self.builder.planned_steps(sample, run_id)
+                progress = f"step {done} of {planned}" if planned else f"step {done}"
+                set_chip(self.follow_chip, f"Following {sample}, {progress}", "accent")
+            else:
+                set_chip(self.follow_chip, "Following the run, waiting for readings", "accent")
+        else:
+            if not self._sample:
+                self.follow_chip.setVisible(False)
+                return
+            text = f"Manual: {self._sample}"
+            if self._follow_note == "picked":
+                text += " (follow turned off)"
+            set_chip(self.follow_chip, text, "neutral")
+        self.follow_chip.setVisible(True)
+
+    def _render_equal_area(self) -> None:
+        frame, series = self.frame, self.series
+        if series is not None and self._position is None and len(series.positions) > 1:
+            number = self.selected_step or series.latest_step
+            points = []
+            treatment = ""
+            for position, step in series.positions_at_step(number) if number else ():
+                vector = step.vector(frame)
+                if vector is None or vector.declination_deg is None:
+                    continue
+                treatment = step.treatment.label
+                row = {**_step_row(step, frame), "Position (mm)": position.position_mm}
+                points.append(DirectionPoint(("pos", position.position_mm), vector.declination_deg, vector.inclination_deg,
+                                             "", f"{position.label}\n" + _step_tooltip(step, frame), row))
             self.equal_area.set_points(points, connect=False)
-            treatment = profile[0].step.treatment.label if profile else ""
-            self.equal_area.set_caption(f"Step {step_number}, {treatment}: one point per position" if step_number else "")
+            self.equal_area.set_caption(f"Step {number}, {treatment}: one point per position" if points else "")
             return
-        steps = self.shown.steps if self.shown else ()
         points = []
-        for step in steps:
+        for step in self.shown.steps if self.shown else ():
             vector = step.vector(frame)
             if vector is not None and vector.declination_deg is not None:
                 points.append(DirectionPoint(("step", step.number), vector.declination_deg, vector.inclination_deg,
-                                             step.treatment.value_text, _step_tooltip(step, frame)))
+                                             step.treatment.value_text, _step_tooltip(step, frame), _step_row(step, frame)))
         self.equal_area.set_points(points, connect=True)
         self.equal_area.set_caption(f"Demagnetization path, {self.shown.label.lower()}" if self.shown else "")
 
@@ -437,7 +558,7 @@ class ResultsPage(QWidget):
                 continue
             horizontal, vertical = zijderveld_points(vector)
             points.append(OrthoPoint(("step", step.number), horizontal, vertical, step.treatment.value_text,
-                                     _step_tooltip(step, frame)))
+                                     _step_tooltip(step, frame), _step_row(step, frame)))
         self.zijderveld.set_points(points, ZIJDERVELD_AXES[frame], UNIT)
         self.zijderveld.set_caption(f"{FRAME_LABELS[frame]}, {self.shown.label.lower()}" if self.shown else "")
 
@@ -447,36 +568,20 @@ class ResultsPage(QWidget):
         units = {(t.kind, t.unit) for t in treated}
         numeric = len(units) == 1 and all(t.value is not None for t in treated) and all(s.treatment.known for s in steps)
         points = []
+        for index, step in enumerate(steps):
+            if numeric:
+                x = step.treatment.value if step.treatment.kind != "NRM" else 0.0
+            else:
+                x = float(index)
+            points.append(DecayPoint(("step", step.number), x or 0.0, step.m_over_m0, step.intensity,
+                                     step.treatment.value_text, _step_tooltip(step, self.frame), _step_row(step, self.frame)))
         if numeric:
             kind, unit = next(iter(units))
             name = {"TH": "Temperature"}.get(kind, f"{kind} field")
-            x_label = f"{name} ({unit})" if unit else name
-            for step in steps:
-                value = step.treatment.value if step.treatment.kind != "NRM" else 0.0
-                points.append(DecayPoint(("step", step.number), value or 0.0, step.m_over_m0, step.intensity,
-                                         step.treatment.value_text, _step_tooltip(step, self.frame)))
-            self.decay.set_points(points, x_label, unit=UNIT)
+            self.decay.set_points(points, f"{name} ({unit})" if unit else name, unit=UNIT)
         else:
-            for index, step in enumerate(steps):
-                points.append(DecayPoint(("step", step.number), float(index), step.m_over_m0, step.intensity,
-                                         step.treatment.value_text, _step_tooltip(step, self.frame)))
             self.decay.set_points(points, "Step (treatment)", unit=UNIT, categorical=[s.treatment.value_text for s in steps])
         self.decay.set_caption(self.shown.label if self.shown else "")
-
-    def _render_downcore(self, series: SampleSeries | None, step_number: int | None) -> None:
-        frame = self.frame
-        profile = series.downcore(step_number, frame) if series is not None and step_number is not None else []
-        values = [
-            ProfileValue(("pos", p.position_mm), p.position_mm, p.declination, p.inclination, p.intensity,
-                         f"{p.label}\n" + _step_tooltip(p.step, frame))
-            for p in profile
-        ]
-        unit = "Reading" if series is not None and series.position_unit == "reading" else "Position (mm)"
-        self.downcore.set_values(values, unit, UNIT)
-        if series is not None and step_number is not None and not values:
-            self.downcore.set_empty_text("No positions with this step yet")
-        treatment = profile[0].step.treatment.label if profile else ""
-        self.downcore.set_caption(f"Step {step_number}, {treatment}, {FRAME_LABELS[frame].lower()}" if profile else "")
 
     def _render_table(self) -> None:
         steps = list(self.shown.steps) if self.shown else []
@@ -498,42 +603,47 @@ class ResultsPage(QWidget):
                 item.setToolTip(_step_tooltip(step, self.frame))
                 self.table.setItem(row, column, item)
         self.table.blockSignals(False)
-        self._tag(self.table_chip, self.shown.label if self.shown else "")
+        self.table_caption.setText(self.shown.label if self.shown else "")
 
-    @staticmethod
-    def _tag(label: QLabel, text: str) -> None:
-        set_chip(label, text)
-        label.setVisible(bool(text))
+    # -------------------------------------------------------- selection
+    def select_step(self, number: int | None) -> None:
+        """Select one step everywhere (None clears; the net then shows the latest step)."""
+        self.selected_step = number
+        if self.series is not None and self._position is None and len(self.series.positions) > 1:
+            self._render_equal_area()
+        self._render_selection()
 
-    # -------------------------------------------------------- interaction
-    def _apply_highlight(self, step_key: tuple | None, pos_key: tuple | None) -> None:
-        self.equal_area.set_highlight(pos_key if not self.equal_area.connect else step_key)
-        self.zijderveld.set_highlight(step_key)
-        self.decay.set_highlight(step_key)
-        self.downcore.set_highlight(pos_key)
-        number = step_key[1] if step_key else None
+    def move_selection(self, delta: int) -> None:
+        numbers = [step.number for step in self.shown.steps] if self.shown else []
+        if not numbers:
+            return
+        if self.selected_step in numbers:
+            index = max(0, min(len(numbers) - 1, numbers.index(self.selected_step) + delta))
+        else:
+            index = len(numbers) - 1 if delta < 0 else 0
+        self.select_step(numbers[index])
+
+    def _render_selection(self) -> None:
+        key = ("step", self.selected_step) if self.selected_step is not None else None
+        self.equal_area.set_highlight(key if self.equal_area.connect else None)
+        self.zijderveld.set_highlight(key)
+        self.decay.set_highlight(key)
         self.table.blockSignals(True)
         row = next((r for r in range(self.table.rowCount())
-                    if self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) == number), -1)
+                    if self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) == self.selected_step), -1)
         if row >= 0:
+            self.table.setCurrentCell(row, self.table.currentColumn() if self.table.currentColumn() >= 0 else 0)
             self.table.selectRow(row)
         else:
+            self.table.setCurrentItem(None)
             self.table.clearSelection()
         self.table.blockSignals(False)
-
-    def _hovered(self, key: object) -> None:
-        if isinstance(key, tuple) and key[0] == "step":
-            self._apply_highlight(key, self._pos_key)
-        elif isinstance(key, tuple) and key[0] == "pos":
-            self._apply_highlight(self._step_key, key)
-        else:
-            self._apply_highlight(self._step_key, self._pos_key)
 
     def _activated(self, key: object) -> None:
         if not isinstance(key, tuple):
             return
         if key[0] == "step":
-            self._select_step(key[1])
+            self.select_step(key[1])
         elif key[0] == "pos":
             index = self.position_combo.findData(key[1])
             if index >= 0:
@@ -541,42 +651,26 @@ class ResultsPage(QWidget):
 
     def _row_chosen(self, row: int) -> None:
         item = self.table.item(row, 0) if row >= 0 else None
-        if item is not None:
-            self._select_step(item.data(Qt.ItemDataRole.UserRole))
+        if item is not None and item.data(Qt.ItemDataRole.UserRole) != self.selected_step:
+            self.select_step(item.data(Qt.ItemDataRole.UserRole))
 
-    def _select_step(self, number: int) -> None:
-        self._step_key = ("step", number)
-        index = self.step_combo.findData(number)
-        if index >= 0 and index != self.step_combo.currentIndex():
-            self.step_combo.setCurrentIndex(index)  # re-renders
-        else:
-            self._apply_highlight(self._step_key, self._pos_key)
+    def _position_chosen(self, _index: int) -> None:
+        self._position = self.position_combo.currentData()
+        self._render()
 
     def _frame_chosen(self, frame: str) -> None:
         self._preferred_frame = frame
         self._render()
 
-    def _run_chosen(self, _index: int) -> None:
-        self.update_view()
-
-    def _sample_chosen(self) -> None:
-        if self.window.engine.active:
-            self.follow.setChecked(False)
-        self._step_key = None
-        self.update_view()
-
     # ---------------------------------------------------------------- API
     def show_sample(self, sample_id: str, *, navigate: bool = True) -> bool:
-        """Show one sample's results (for the Queue page). False when it has no readings."""
-        self.follow.setChecked(False)
+        """Show one sample's results (for the Queue page); follow turns off. False when it has no readings."""
         self.update_view()
         if self.run_combo.currentData() and self.sample_combo.findData(sample_id) < 0:
             self.run_combo.setCurrentIndex(0)  # the sample is in another run: show every run
-        index = self.sample_combo.findData(sample_id)
-        if index >= 0:
-            self.sample_combo.setCurrentIndex(index)
-            self._step_key = None
-            self.update_view()
+        found = self.sample_combo.findData(sample_id) >= 0
+        if found:
+            self.pick_sample(sample_id)
         if navigate:
             self.window.show_page("Plots")
-        return index >= 0
+        return found
