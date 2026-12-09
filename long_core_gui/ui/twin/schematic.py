@@ -985,7 +985,7 @@ class TrackSchematic(QWidget):
             left, right = (x0, x1) if x0 <= x1 else (x1, x0)
             return QRectF(left, y, max(1.5, right - left), h)
 
-        outer_u0 = -geometry.leader_length_cm
+        outer_u0 = geometry.tray_top_cm
         outer_u1 = outer_u0 + geometry.full_tray_length_cm
         outer = span_rect(outer_u0, outer_u1)
         bands = tuple(span_rect(u0, u1) for u0, u1 in geometry.tray_extents_cm)

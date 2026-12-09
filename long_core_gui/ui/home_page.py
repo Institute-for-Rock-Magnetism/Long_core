@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Callable
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QMessageBox, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTableWidget, QVBoxLayout,
     QWidget,
 )
@@ -321,6 +321,12 @@ class HomePage(QWidget):
         self.cups_view = SegmentedControl([("cups", "Cups"), ("calibrate", "Calibrate")], "cups")
         self.cups_view.on_change(self.show_cups_view)
         view_row = QHBoxLayout()
+        # Tray type: each physical tray has its own length and holder layout (Track setup page).
+        self.tray_choice = QComboBox()
+        self.tray_choice.setToolTip("The tray on the track. Runs, the cup positions and the twin use its values; "
+                                    "add or edit tray types on the Track setup page.")
+        self.tray_choice.currentIndexChanged.connect(self._on_tray_chosen)
+        view_row.addWidget(self.tray_choice)
         view_row.addWidget(self.cups_view)
         view_row.addStretch(1)
         panel.body.addLayout(view_row)
@@ -411,6 +417,30 @@ class HomePage(QWidget):
         editor_layout.addStretch(1)
         self.cups_stack.addWidget(editor)
         return panel
+
+    def _load_tray_choice(self) -> None:
+        config = getattr(self.window, "config", None)
+        trays = getattr(config, "trays", ())
+        names = [tray.name for tray in trays]
+        if [self.tray_choice.itemText(i) for i in range(self.tray_choice.count())] != names:
+            self.tray_choice.blockSignals(True)
+            self.tray_choice.clear()
+            self.tray_choice.addItems(names)
+            self.tray_choice.blockSignals(False)
+        active = getattr(config, "active_tray", "")
+        if active in names and self.tray_choice.currentText() != active:
+            self.tray_choice.blockSignals(True)
+            self.tray_choice.setCurrentIndex(names.index(active))
+            self.tray_choice.blockSignals(False)
+        self.tray_choice.setEnabled(bool(names) and not self.window.engine.active)
+
+    def _on_tray_chosen(self, index: int) -> None:
+        name = self.tray_choice.itemText(index)
+        select = getattr(self.window, "select_tray", None)
+        if name and callable(select) and not select(name):
+            self._load_tray_choice()
+            return
+        self._load_editor_from_geometry()
 
     def show_cups_view(self, key: str) -> None:
         """'cups' shows the holder table; 'calibrate' the Center offset / separation editor."""
@@ -543,7 +573,7 @@ class HomePage(QWidget):
             last = offset + (count - 1) * spacing
             if last > geometry.full_tray_length_cm:
                 message = (
-                    f"Cup {count} would sit {last:g} cm from the tray top, beyond the "
+                    f"Cup {count} would sit {last:g} cm from the tray reference, beyond the "
                     f"{geometry.full_tray_length_cm:g} cm tray. Reduce the spacing, the offset or the number of cups."
                 )
             else:
@@ -574,6 +604,20 @@ class HomePage(QWidget):
         return set(geometry.HOLDERS) <= set(geometry.calibrated)
 
     def _show_measured_state(self) -> None:
+        geometry = self._geometry()
+        if getattr(geometry, "tray_kind", "discrete") == "continuous":
+            set_dynamic_property(self.measured_note, "level", "warning")
+            _set_text(self.measured_note, "The u-channel tray has no holders: choose a discrete tray for a cup run.")
+            return
+        source = geometry.source("holder_spacing_cm") if hasattr(geometry, "source") else ""
+        if not self._measured() and source.startswith("site record"):
+            set_dynamic_property(self.measured_note, "level", "warning")
+            _set_text(
+                self.measured_note,
+                "From the IRM database records (every discrete run used 5, 25, ..., 145 cm): verify with a ruler "
+                "from the tray reference point to each holder centre, then Save.",
+            )
+            return
         if self._measured():
             set_dynamic_property(self.measured_note, "level", "ready")
             _set_text(self.measured_note, "Measured values saved for this instrument.")
@@ -602,10 +646,14 @@ class HomePage(QWidget):
         if not callable(setter):
             QMessageBox.information(self, "Cannot save cups", "Saving cup positions is not available in this build.")
             return False
+        entered = candidate.with_holders(
+            candidate.holder_offset_cm, candidate.holder_spacing_cm, candidate.holder_count, calibrated=True,
+        )
+        if hasattr(entered, "with_sources"):
+            stamp = time.strftime("%Y-%m-%d %H:%M")
+            entered = entered.with_sources(**{name: f"entered on the Home page {stamp}" for name in entered.HOLDERS})
         saved = setter(
-            candidate.with_holders(
-                candidate.holder_offset_cm, candidate.holder_spacing_cm, candidate.holder_count, calibrated=True,
-            ),
+            entered,
             message=(
                 f"Tray holders saved: centre offset {candidate.holder_offset_cm:g} cm, separation "
                 f"{candidate.holder_spacing_cm:g} cm, {candidate.holder_count} holders"
@@ -760,6 +808,7 @@ class HomePage(QWidget):
 
         self._refresh_instrument()
         self._refresh_database()
+        self._load_tray_choice()
 
         if steps:
             queue_status = f"{_plural(len(steps), 'row')}; {on_tray} on the tray for the next run."

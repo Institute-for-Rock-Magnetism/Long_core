@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
 
 from ..domain import Action, ActionBuilder, ActionOpcode, DomainValidationError, HomingPolicy, MoveTarget, QueuePlan, QueueStep
 from ..domain.tray import TrayTarget, TrayTargetKind, is_tray_run, tray_steps
+from ..domain.track_setup import missing_setup
+from ..domain.travel import check_run_travel
 from ..domain.twin import StationKind, TrackGeometry
 from ..infrastructure import ApplicationConfig
 from ..services.run_engine import RunEngine
@@ -29,6 +31,7 @@ from .theme import DARK_THEME, LIGHT_THEME, apply_theme, load_saved_theme, save_
 from .widgets import GlassCanvas, HeaderUpdateButton, set_dynamic_property
 from .commissioning import CommissioningPage
 from .motor_test import SPEEDS, MotorTestPage
+from .track_setup import TrackSetupPage
 from .pages import InstrumentsPage, LogsPage, OverviewPage, QueuePage, RunPage
 from .results_page import ResultsPage
 from .twin import InstrumentTwinPage
@@ -84,7 +87,7 @@ class MainWindow(QMainWindow):
     # everywhere (tests, show_page, --page); labels are what the rail shows.
     NAV_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("Measure", ("Overview", "Queue", "Run", "Twin", "Plots", "Run data", "Database")),
-        ("Instrument", ("Instruments", "Commissioning", "Motor test", "Logs")),
+        ("Instrument", ("Instruments", "Commissioning", "Motor test", "Track setup", "Logs")),
     )
     NAV_LABELS = {"Overview": "Home", "Plots": "Results", "Motor test": "Motor"}
 
@@ -110,10 +113,11 @@ class MainWindow(QMainWindow):
             "Overview": OverviewPage(self), "Queue": QueuePage(self), "Run": RunPage(self),
             "Twin": InstrumentTwinPage(self), "Plots": ResultsPage(self), "Run data": DataPage(self), "Database": None,
             "Instruments": InstrumentsPage(self), "Commissioning": CommissioningPage(self), "Motor test": MotorTestPage(self),
-            "Logs": LogsPage(self),
+            "Track setup": None, "Logs": LogsPage(self),
         }
         # Built after the Queue page: new database steps use its Add a step form.
         self.pages["Database"] = DatabasePage(self)
+        self.pages["Track setup"] = TrackSetupPage(self)
         self.nav_buttons: dict[str, QPushButton] = {}
         for index, (section, names) in enumerate(self.NAV_SECTIONS):
             if index:
@@ -366,10 +370,18 @@ class MainWindow(QMainWindow):
         steps = self.run_steps()
         if not steps:
             return ()
-        actions = ActionBuilder().build(QueuePlan(steps, self.homing), self.config.track_geometry)
+        geometry = self.config.track_geometry
+        actions = ActionBuilder().build(QueuePlan(steps, self.homing), geometry)
         if not self._homes_first(actions):
             actions = self._homing_actions("pre-run home") + actions
+        # Refuse targets beyond the limit switches before anything moves.
+        check_run_travel(actions, geometry)
         return actions
+
+    def hardware_run_blockers(self, steps: tuple[QueueStep, ...] | None = None) -> tuple[str, ...]:
+        """Set Up values (LabVIEW names) still placeholders that a run on the instrument needs."""
+        steps = self.run_steps() if steps is None else steps
+        return missing_setup(self.config.track_geometry, tray=is_tray_run(steps))
 
     @staticmethod
     def _homes_first(actions: tuple[Action, ...]) -> bool:
@@ -386,7 +398,12 @@ class MainWindow(QMainWindow):
         if self.motion.active:
             QMessageBox.information(self, "Track moving", "Wait for the track to stop before starting a run."); return
         if not self.config.simulation_mode:
-            QMessageBox.warning(self, "Hardware execution unavailable", "Live execution requires verified instrument adapters. Enable simulation to run a queue.")
+            missing = self.hardware_run_blockers()
+            text = "Live execution requires verified instrument adapters. Enable simulation to run a queue."
+            if missing:
+                text += ("\n\nThese Set Up values are still placeholders; measure or enter them on the Track setup "
+                         "and Motor pages first:\n- " + "\n- ".join(missing))
+            QMessageBox.warning(self, "Hardware execution unavailable", text)
             return
         run_page: RunPage = self.pages["Run"]
         self.homing = HomingPolicy(run_page.homing.currentText())
@@ -409,6 +426,9 @@ class MainWindow(QMainWindow):
         run_page.progress.setValue(0)
         self.engine.start(actions)
         self._run_record = {"run_id": self.engine.run_id, "state": "Running", "started_at": datetime.now().astimezone().isoformat(), "plan": QueuePlan(steps, self.homing).to_dict(), "actions": len(actions), "mode": "simulation"}
+        if is_tray_run(steps):
+            # Which tray type (and LabVIEW Tray #) the holder positions came from.
+            self._run_record["tray"] = self.config.tray.to_dict()
         try:
             self.repository.save_run(self._run_record, self.results)
         except OSError as exc:
@@ -484,16 +504,30 @@ class MainWindow(QMainWindow):
                 message = "To bring the tray home, tick Ready to move, then press Find home and confirm."
             else:
                 self._motor_tab(page, "Move")
+                problem = geometry.travel_problem(position_cm, target.label[:1].upper() + target.label[1:])
+                if problem:
+                    # Never clamp a hardware target to the end of the track: say why instead.
+                    self._motor_note(page, f"Not set: {problem}")
+                    self.log_event(f"Move to {target.label} refused: beyond a limit switch", logging.WARNING)
+                    return False
                 goto = getattr(page, "goto_cm", None)
                 if goto is not None:
-                    goto.setValue(min(goto.maximum(), max(goto.minimum(), position_cm)))
+                    goto.setValue(position_cm)
                 message = (f"Go to position is set to {position_cm:.1f} cm ({target.label}) at "
                            f"{preset.label.lower()} speed. Tick Ready to move, then press Go to position and confirm.")
+                stations = (target.station,) if target.station is not None else ()
+                missing = missing_setup(geometry, tray=target.kind is TrayTargetKind.HOLDER, stations=stations, run=False)
+                if missing:
+                    message += " Placeholders behind this position: " + "; ".join(missing) + "."
             self._motor_note(page, message)
             self.log_event(f"Move to {target.label}: confirm it on the Motor page")
             return False
         if self.track_busy:
             self.log_event("Cannot move the tray now: the track is busy", logging.WARNING)
+            return False
+        problem = geometry.travel_problem(position_cm, target.label[:1].upper() + target.label[1:])
+        if problem:
+            self.log_event(f"Move refused: {problem}", logging.WARNING)
             return False
         if target.kind is TrayTargetKind.HOME:
             actions = self._homing_actions("go home", velocity_cm_s)
@@ -542,6 +576,28 @@ class MainWindow(QMainWindow):
         if load_stations is not None:
             load_stations()
         self.changed(message)
+        return True
+
+    def select_tray(self, name: str) -> bool:
+        """Make another tray type active: the Home page, runs and the twin use its values."""
+        if self.track_busy:
+            self.log_event("Tray type not changed: wait for the track to stop", logging.WARNING)
+            return False
+        if name == self.config.active_tray:
+            return True
+        self.config = self.config.with_active_tray(name)
+        self.instrument_state.set_geometry(self.config.track_geometry)
+        self.changed(f"Active tray: {name}")
+        return True
+
+    def save_tray_profile(self, profile, *, select: bool = False, message: str = "") -> bool:
+        """Add or update a tray type in the config (and the twin, when it is the active one)."""
+        if self.track_busy:
+            self.log_event("Tray type not saved: wait for the track to stop", logging.WARNING)
+            return False
+        self.config = self.config.with_tray(profile, select=select)
+        self.instrument_state.set_geometry(self.config.track_geometry)
+        self.changed(message or f"Tray type saved: {profile.name}")
         return True
 
     def _start_motion(self, job: str, actions: tuple[Action, ...]) -> bool:

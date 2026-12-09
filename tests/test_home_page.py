@@ -33,8 +33,8 @@ APP = QApplication.instance() or QApplication([])
 
 
 def publish_tray_at_home(store: InstrumentStateStore, t: float) -> None:
-    """A simulated, homed tray sample 30 cm out, so the tray and all its cups are on the drawn rail."""
-    steps = cm_to_steps(30.0, store.snapshot().geometry or TrackGeometry())
+    """A simulated, homed tray 15 cm out, so the 150 cm tray and all its cups are on the drawn 170 cm rail."""
+    steps = cm_to_steps(15.0, store.snapshot().geometry or TrackGeometry())
     store.publish_track_sample(TrackSample(t, steps, 0, "IDLE", homed=True), Provenance.SIMULATED, source="test")
 
 
@@ -121,8 +121,8 @@ class HomePageTests(unittest.TestCase):
 
     def test_holder_editor_starts_unmeasured_validates_and_saves(self):
         geometry = self.store.snapshot().geometry
-        self.assertIn("Not measured yet", self.home.measured_note.text())
-        self.assertIn("LONG CORE.SET UP", self.home.measured_note.text())
+        self.assertIn("verify with a ruler", self.home.measured_note.text())
+        self.assertIn("IRM database records", self.home.measured_note.text())
         self.assertEqual(self.home.cups_stack.currentIndex(), 1)  # Calibrate view first
         self.assertEqual(self.home.holder_count.maximum(), 8)
 
