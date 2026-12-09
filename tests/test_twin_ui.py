@@ -11,6 +11,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
 from long_core_gui.domain.twin import (
@@ -35,16 +36,21 @@ class InstrumentTwinUiTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.repo = WorkspaceRepository(Path(self.temp.name) / "data")
+        self.ui_settings = QSettings(str(Path(self.temp.name) / "ui.ini"), QSettings.Format.IniFormat)
         self.window = MainWindow(
             ApplicationConfig(simulation_speed=10.0),
             self.repo,
             logging.getLogger("test_twin_ui"),
+            settings=self.ui_settings,
         )
         self.window.show()
         APP.processEvents()
 
     def tearDown(self):
+        from long_core_gui.ui.theme import LIGHT_THEME, apply_theme
+
         self.window.close()
+        apply_theme(LIGHT_THEME)
         self.temp.cleanup()
 
     def test_twin_page_registered_in_workspace_nav_after_run(self):
@@ -297,3 +303,17 @@ class InstrumentTwinUiTests(unittest.TestCase):
                     source,
                     f"forbidden command/hardware token {token!r} found in {path.name}",
                 )
+
+    def test_twin_dark_theme_and_station_labels_fit_at_1080x700(self):
+        from long_core_gui.ui.theme import DARK_THEME
+
+        twin = self.window.pages["Twin"]
+        self.window.set_theme(DARK_THEME, persist=False)
+        self.window.resize(1080, 700)
+        self.window.show_page("Twin")
+        APP.processEvents()
+        self.assertFalse(twin.grab().isNull())
+        self.assertIsNotNone(twin.schematic.last_station_labels_bottom)
+        self.assertLessEqual(twin.schematic.last_station_labels_bottom, twin.schematic.height())
+        self.assertIn("st", twin._track_steps.text())
+        self.assertIn("st/s", twin._track_steps.text())

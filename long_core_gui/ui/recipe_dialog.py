@@ -1,5 +1,6 @@
 """Validated recipe editor for all recovered metadata and acquisition fields."""
 from __future__ import annotations
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit,
                               QMessageBox, QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 from ..domain import (QueueStep, MeasurementMode, MeasurementType, TreatmentType, TreatmentOrder, ContinuousMeasurementParameters, DiscreteMeasurementParameters)
@@ -56,6 +57,14 @@ class RecipeDialog(QDialog):
             scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(panel)
             tabs.addTab(scroll, title)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn is not None:
+            save_btn.setProperty("kind", "primary")
+            save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setProperty("kind", "secondary")
+            cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         buttons.accepted.connect(self.save); buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 

@@ -6,7 +6,7 @@ from datetime import datetime
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
@@ -19,16 +19,26 @@ from ..services.run_engine import RunEngine
 from ..services.storage import WorkspaceRepository
 from ..services.twin_feed import InstrumentStateStore
 from .data_page import DataPage
-from .widgets import GlassCanvas, HeaderUpdateButton
+from .theme import DARK_THEME, LIGHT_THEME, apply_theme, load_saved_theme, save_theme
+from .widgets import GlassCanvas, HeaderUpdateButton, set_dynamic_property
 from .commissioning import CommissioningPage
 from .pages import InstrumentsPage, LogsPage, OverviewPage, PlotsPage, QueuePage, RunPage
 from .twin import InstrumentTwinPage
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, config: ApplicationConfig, repository: WorkspaceRepository, logger: logging.Logger) -> None:
+    def __init__(
+        self,
+        config: ApplicationConfig,
+        repository: WorkspaceRepository,
+        logger: logging.Logger,
+        *,
+        settings: QSettings | None = None,
+    ) -> None:
         super().__init__()
         self.config, self.repository, self.logger = config, repository, logger
+        self._ui_settings = settings
+        self.theme_mode = load_saved_theme(settings)
         self.queue_steps: list[QueueStep] = []
         self.results: list[dict[str, object]] = []
         self.homing = HomingPolicy.EVERY_QUEUE
@@ -51,6 +61,7 @@ class MainWindow(QMainWindow):
         self.resize(1440, 900)
         self.setMinimumSize(1080, 700)
         self._build_ui()
+        self.set_theme(self.theme_mode, persist=False)
         self._restore()
         self.show_page("Overview")
 
@@ -93,29 +104,42 @@ class MainWindow(QMainWindow):
         nav.addStretch()
 
         safety_card = QFrame(); safety_card.setObjectName("sidebarSafety")
-        safety_layout = QVBoxLayout(safety_card); safety_layout.setContentsMargins(12, 10, 12, 10); safety_layout.setSpacing(3)
-        safety_title = QLabel("PORT SAFETY LOCK"); safety_title.setObjectName("sidebarSafetyTitle")
+        hw_state = "enabled" if self.config.hardware_enabled else "locked"
+        safety_card.setProperty("hardware", hw_state)
+        safety_layout = QVBoxLayout(safety_card); safety_layout.setContentsMargins(12, 9, 12, 9); safety_layout.setSpacing(3)
+        safety_title = QLabel(
+            "HARDWARE PROBES ENABLED" if self.config.hardware_enabled else "SIMULATION ONLY · LOCKED"
+        )
+        safety_title.setObjectName("sidebarSafetyTitle")
+        safety_title.setProperty("hardware", hw_state)
         safety = QLabel(
-            "Enabled by operator" if self.config.hardware_enabled
-            else "Closed by default\nNo physical ports open"
+            "Read-only probes & gated track\nRuns stay simulated" if self.config.hardware_enabled
+            else "Physical serial ports closed\nNo hardware I/O active"
         )
         safety.setObjectName("sidebarSafetyCopy"); safety.setWordWrap(True)
         safety_layout.addWidget(safety_title); safety_layout.addWidget(safety)
+        self.safety_card, self.safety_title, self.safety_copy = safety_card, safety_title, safety
         nav.addWidget(safety_card)
 
-        content = QVBoxLayout(); content.setContentsMargins(0, 0, 0, 0); content.setSpacing(12)
-        top = QFrame(); top.setObjectName("topbar"); top_layout = QHBoxLayout(top); top_layout.setContentsMargins(34, 14, 34, 14)
+        content = QVBoxLayout(); content.setContentsMargins(0, 0, 0, 0); content.setSpacing(10)
+        top = QFrame(); top.setObjectName("topbar"); top_layout = QHBoxLayout(top); top_layout.setContentsMargins(24, 10, 24, 10); top_layout.setSpacing(10)
         location = QVBoxLayout(); location.setSpacing(0)
         app_label = QLabel("2G U-CHANNEL LONG CORE"); app_label.setObjectName("topEyebrow")
         self.page_location = QLabel("Control center"); self.page_location.setObjectName("topLocation")
         location.addWidget(app_label); location.addWidget(self.page_location)
         top_layout.addLayout(location); top_layout.addStretch()
         self._top_layout, self.updater, self.update_button = top_layout, None, None
-        self.mode_badge = QLabel("SIMULATION · PROBES ENABLED" if self.config.hardware_enabled else "SIMULATION MODE")
+        self.theme_button = QPushButton("Dark mode")
+        self.theme_button.setObjectName("themeToggle")
+        self.theme_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_button.setAccessibleName("Toggle light and dark theme")
+        self.theme_button.clicked.connect(self.toggle_theme)
+        top_layout.addWidget(self.theme_button)
+        self.mode_badge = QLabel("HARDWARE PROBES ENABLED" if self.config.hardware_enabled else "SIMULATION ONLY")
         self.mode_badge.setObjectName("modeBadgeLive" if self.config.hardware_enabled else "modeBadge")
         top_layout.addWidget(self.mode_badge)
         body = QFrame(); body.setObjectName("contentBody")
-        body_layout = QVBoxLayout(body); body_layout.setContentsMargins(20, 16, 20, 20); body_layout.addWidget(self.stack)
+        body_layout = QVBoxLayout(body); body_layout.setContentsMargins(16, 12, 16, 14); body_layout.addWidget(self.stack)
         content.addWidget(top); content.addWidget(body, 1)
         content_widget = QWidget(); content_widget.setLayout(content)
         shell.addWidget(sidebar); shell.addWidget(content_widget, 1); self.setCentralWidget(central)
@@ -143,6 +167,22 @@ class MainWindow(QMainWindow):
         self.updater = updater
         self.update_button = HeaderUpdateButton(updater, self._top_layout.parentWidget())
         self._top_layout.insertWidget(1, self.update_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_theme(self, theme: str, *, persist: bool = True) -> str:
+        mode = apply_theme(theme, self)
+        self.theme_mode = mode
+        if persist:
+            save_theme(mode, self._ui_settings)
+        is_dark = mode == DARK_THEME
+        self.theme_button.setText("Light mode" if is_dark else "Dark mode")
+        self.theme_button.setToolTip("Switch to light theme" if is_dark else "Switch to dark theme")
+        set_dynamic_property(self.theme_button, "theme", mode)
+        if self.update_button is not None:
+            self.update_button.apply_theme(mode)
+        return mode
+
+    def toggle_theme(self) -> None:
+        self.set_theme(LIGHT_THEME if self.theme_mode == DARK_THEME else DARK_THEME)
 
     def show_page(self, name: str) -> None:
         if name != "Commissioning" and self.pages["Commissioning"].track_busy:

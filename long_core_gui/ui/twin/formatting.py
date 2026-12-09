@@ -125,8 +125,8 @@ def _compact_squid_token(value: str | None) -> str:
 
 
 def format_track_telemetry(readout: TrackReadout) -> str:
-    vp = f"{format_steps(readout.position_steps)} st" if readout.position_steps is not None else "—"
-    vg = f"{format_steps(readout.remaining_steps)} st" if readout.remaining_steps is not None else "—"
+    vp = f"{format_steps(readout.position_steps)} st"
+    vg = f"{format_steps(readout.remaining_steps)} st"
     if readout.position_steps is None:
         vel = "— st/s"
     else:

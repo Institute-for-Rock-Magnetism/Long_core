@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Callable
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout
 
-from ...domain.twin import track_readout
-from ..widgets import glass_shadow
+from ...domain.twin import Provenance, track_readout
+from ..widgets import glass_shadow, set_status_pill, status_pill
 from .formatting import format_cm
 from .schematic import TrackSchematic
 
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 
 class RunTwinPanel(QFrame):
-    """Animated track schematic plus a one-line run summary.
+    """Animated track schematic plus a compact one-line run summary.
 
     It reads the shared InstrumentStateStore only and never sends commands. The
     animation timer runs only while the panel is visible, like the Twin page.
@@ -37,29 +37,28 @@ class RunTwinPanel(QFrame):
         self._last_label_at: float | None = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 8, 12, 6)
-        root.setSpacing(4)
+        root.setContentsMargins(10, 6, 10, 6)
+        root.setSpacing(3)
 
         head = QHBoxLayout()
-        head.setSpacing(10)
+        head.setSpacing(8)
         title = QLabel("Instrument twin")
-        title.setObjectName("twinTitle")
-        subtitle = QLabel("Display only · sends no commands")
-        subtitle.setObjectName("twinSubtitle")
+        title.setObjectName("twinCompactTitle")
+        self.prov_pill = status_pill("NO DATA", "none")
         head.addWidget(title)
-        head.addWidget(subtitle)
-        head.addSpacing(8)
-        # The summary may be long (state, line, sample, action, tray); let it
-        # take the free width and elide-wrap instead of pushing the button off.
+        head.addWidget(self.prov_pill)
+        # Let the tabular summary take the free width instead of pushing buttons off.
         self.summary = QLabel("No active queue")
-        self.summary.setObjectName("twinSubtitle")
+        self.summary.setObjectName("twinMonoSummary")
         self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.summary.setWordWrap(True)
+        self.summary.setWordWrap(False)
         self.summary.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         head.addWidget(self.summary, 1)
         self.full_view = QPushButton("Full twin view")
+        self.full_view.setObjectName("compactButton")
         self.full_view.setProperty("kind", "secondary")
+        self.full_view.setCursor(Qt.CursorShape.PointingHandCursor)
         self.full_view.setToolTip("Open the Twin page with track, coil, SQUID and queue detail")
         self.full_view.clicked.connect(lambda: window.show_page("Twin"))
         head.addWidget(self.full_view)
@@ -119,6 +118,20 @@ class RunTwinPanel(QFrame):
         readout = track_readout(track, snap.geometry, now)
         if readout.position_cm is not None:
             parts.append(f"Tray {format_cm(readout.position_cm, readout.units_calibrated)}")
+
+        if readout.stale:
+            set_status_pill(self.prov_pill, "STALE", "stale")
+        elif snap.track.provenance is Provenance.LIVE:
+            set_status_pill(self.prov_pill, "LIVE", "live")
+        elif (
+            snap.track.provenance is Provenance.SIMULATED
+            or snap.queue.provenance is Provenance.SIMULATED
+        ):
+            set_status_pill(self.prov_pill, "SIMULATED", "simulated")
+        else:
+            set_status_pill(self.prov_pill, "NO DATA", "none")
+
         text = "  ·  ".join(parts) if parts else "No active queue"
         if self.summary.text() != text:
             self.summary.setText(text)
+            self.summary.setToolTip(text)

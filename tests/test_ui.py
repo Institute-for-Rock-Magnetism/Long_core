@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QMessageBox
 from long_core_gui.infrastructure import ApplicationConfig, Subsystem, load_application_config
 from long_core_gui.services import WorkspaceRepository
@@ -21,17 +22,26 @@ class DesktopWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.repo = WorkspaceRepository(Path(self.temp.name)/"data")
-        self.window = MainWindow(ApplicationConfig(simulation_speed=1000), self.repo, logging.getLogger("test_ui"))
+        self.ui_settings = QSettings(str(Path(self.temp.name) / "ui.ini"), QSettings.Format.IniFormat)
+        self.window = MainWindow(
+            ApplicationConfig(simulation_speed=1000),
+            self.repo,
+            logging.getLogger("test_ui"),
+            settings=self.ui_settings,
+        )
         self.window.config_path = Path(self.temp.name)/"application.json"
         self.window.show()
         APP.processEvents()
 
     def tearDown(self):
+        from long_core_gui.ui.theme import LIGHT_THEME, apply_theme
+
         if self.window.engine.active:
             self.window.engine.abort()
             pump_until(lambda: not self.window.engine.active)
         self.window.close()
         self.window.deleteLater()
+        apply_theme(LIGHT_THEME)
         APP.processEvents()
         self.temp.cleanup()
 
@@ -221,3 +231,95 @@ class DesktopWorkflowTests(unittest.TestCase):
         finally:
             first.shutdown()
             second.shutdown()
+
+    def test_theme_toggle_persists_with_explicit_ini_qsettings(self):
+        from long_core_gui.ui.theme import (
+            APP_STYLE, DARK_APP_STYLE, DARK_THEME, LIGHT_THEME, _STYLE_TOKENS, active_theme,
+        )
+
+        for key in (*_STYLE_TOKENS[LIGHT_THEME], "ASSETS_DIR"):
+            token = f"__{key}__"
+            self.assertNotIn(token, APP_STYLE)
+            self.assertNotIn(token, DARK_APP_STYLE)
+        self.assertEqual(self.window.theme_mode, LIGHT_THEME)
+        self.assertEqual(self.window.theme_button.text(), "Dark mode")
+
+        self.window.theme_button.click()
+        APP.processEvents()
+        self.assertEqual(self.window.theme_mode, DARK_THEME)
+        self.assertEqual(active_theme(), DARK_THEME)
+        self.assertEqual(self.window.theme_button.text(), "Light mode")
+        self.assertEqual(self.ui_settings.value("ui/theme"), DARK_THEME)
+
+        # A new window reading the same INI settings restores dark mode.
+        second = MainWindow(
+            ApplicationConfig(simulation_speed=1000),
+            self.repo,
+            logging.getLogger("test_ui_theme"),
+            settings=self.ui_settings,
+        )
+        try:
+            self.assertEqual(second.theme_mode, DARK_THEME)
+            self.assertEqual(second.theme_button.text(), "Light mode")
+            second.theme_button.click()
+            APP.processEvents()
+            self.assertEqual(second.theme_mode, LIGHT_THEME)
+            self.assertEqual(self.ui_settings.value("ui/theme"), LIGHT_THEME)
+        finally:
+            second.close()
+            second.deleteLater()
+            APP.processEvents()
+
+    def test_sidebar_safety_card_and_mode_badge_distinguish_hardware_and_simulation(self):
+        self.assertEqual(self.window.mode_badge.text(), "SIMULATION ONLY")
+        self.assertIn("SIMULATION ONLY", self.window.safety_title.text())
+        self.assertIn("closed", self.window.safety_copy.text().lower())
+
+        hw_settings = QSettings(str(Path(self.temp.name) / "ui-hw.ini"), QSettings.Format.IniFormat)
+        hw_window = MainWindow(
+            ApplicationConfig(simulation_speed=1000, hardware_enabled=True),
+            self.repo,
+            logging.getLogger("test_ui_hw"),
+            settings=hw_settings,
+        )
+        try:
+            self.assertEqual(hw_window.mode_badge.text(), "HARDWARE PROBES ENABLED")
+            self.assertEqual(hw_window.mode_badge.objectName(), "modeBadgeLive")
+            self.assertIn("PROBES ENABLED", hw_window.safety_title.text())
+            self.assertIn("simulated", hw_window.safety_copy.text().lower())
+        finally:
+            hw_window.close()
+            hw_window.deleteLater()
+            APP.processEvents()
+
+    def test_pages_consistency_units_pills_and_viewport_sizes(self):
+        queue = self.window.pages["Queue"]
+        self.assertEqual(queue.add_button.property("kind"), "primary")
+        self.assertEqual(queue._toolbar_buttons["Clear"].property("kind"), "danger")
+        self.assertFalse(queue._toolbar_buttons["Clear"].isEnabled())
+        self.assertEqual(queue.value.suffix(), " mT")
+
+        data = self.window.pages["Run data"]
+        self.assertEqual(data.status_pill.text(), "NO DATA")
+        self.assertEqual(data.status_pill.property("state"), "none")
+        headers = [data.table.horizontalHeaderItem(i).text() for i in range(data.table.columnCount())]
+        self.assertIn("Position (mm)", headers)
+        self.assertIn("X (a.u.)", headers)
+        self.assertIn("Inclination (°)", headers)
+        self.assertIn("Geo incl. (°)", headers)
+
+        plots = self.window.pages["Plots"]
+        self.assertEqual(plots.status_pill.text(), "NO DATA")
+        self.assertEqual(plots.status_pill.property("state"), "none")
+
+        commissioning = self.window.pages["Commissioning"]
+        self.assertEqual(commissioning.track_stop.property("kind"), "danger")
+        self.assertEqual(commissioning.track_abort.property("kind"), "danger")
+        self.assertEqual(commissioning.gate_pill.text(), "SIMULATED")
+
+        for size in ((1080, 700), (1440, 900)):
+            self.window.resize(*size)
+            for name in self.window.pages:
+                self.window.show_page(name)
+                APP.processEvents()
+                self.assertFalse(self.window.grab().isNull(), f"failed to render {name} at {size}")
