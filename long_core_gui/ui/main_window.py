@@ -354,6 +354,10 @@ class MainWindow(QMainWindow):
             self.log_event(f"Cannot create run record: {exc}", logging.ERROR)
             self.engine.abort()
         self.refresh_all()
+        if self.engine.active:
+            # Wherever the run was started (Queue or Run page), watch it live on
+            # the Run page, which embeds the instrument twin.
+            self.show_page("Run")
 
     @staticmethod
     def _format_action(index: int, action: Action) -> str:
