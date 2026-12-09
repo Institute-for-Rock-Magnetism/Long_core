@@ -69,8 +69,11 @@ class ResultsPageTests(unittest.TestCase):
 
     def start(self, steps=None):
         self.window.queue_steps = steps or [step(ORIENTED), step(ORIENTED, TreatmentType.DEGAUSS_XYZ, 10.0), step(PLAIN)]
-        self.window.show_page("Plots")
         self.window.start_run()
+        # Starting a run switches to the Run page (live twin); watch it on Results,
+        # as an operator would.
+        self.assertIs(self.window.stack.currentWidget(), self.window.pages["Run"])
+        self.window.show_page("Plots")
 
     def run_queue(self, steps=None):
         self.start(steps)
