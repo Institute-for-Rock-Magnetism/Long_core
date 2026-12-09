@@ -116,3 +116,12 @@ def nav_icon(name: str, color: str, checked_color: str, *, size: int = 18, ratio
     icon.addPixmap(_pixmap(name, checked_color, size, ratio), QIcon.Mode.Normal, QIcon.State.On)
     icon.addPixmap(_pixmap(name, checked_color, size, ratio), QIcon.Mode.Active, QIcon.State.On)
     return icon
+
+
+def small_icon(name: str, color: str, *, size: int = 14, ratio: float = 2.0) -> QIcon:
+    """A single-colour monochrome icon for inline badges and table cells."""
+    icon = QIcon()
+    if name not in _DRAWINGS:
+        return icon
+    icon.addPixmap(_pixmap(name, color, size, ratio), QIcon.Mode.Normal, QIcon.State.Off)
+    return icon

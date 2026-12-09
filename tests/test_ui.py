@@ -20,6 +20,10 @@ APP = QApplication.instance() or QApplication([])
 
 class DesktopWorkflowTests(unittest.TestCase):
     def setUp(self):
+        env_patch = patch.dict(os.environ, {}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("LONG_CORE_IRMDB_PASSWORD", None)
         self.temp = tempfile.TemporaryDirectory()
         self.repo = WorkspaceRepository(Path(self.temp.name)/"data")
         self.ui_settings = QSettings(str(Path(self.temp.name) / "ui.ini"), QSettings.Format.IniFormat)

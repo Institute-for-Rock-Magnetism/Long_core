@@ -20,6 +20,7 @@ from ..services.storage import WorkspaceRepository
 from ..services.twin_feed import InstrumentStateStore
 from .data_page import DataPage
 from .database_page import DatabasePage
+from .database_session import DatabaseSession
 from .icons import nav_icon
 from .theme import DARK_THEME, LIGHT_THEME, apply_theme, load_saved_theme, save_theme, style_token
 from .widgets import GlassCanvas, HeaderUpdateButton, set_dynamic_property
@@ -49,6 +50,7 @@ class MainWindow(QMainWindow):
         self._close_pending = False
         self._run_record = None
         self.instrument_state = InstrumentStateStore(config.track_geometry)
+        self.database_session = DatabaseSession(self)
         self.engine = RunEngine(self, self.instrument_state, config.simulation_speed)
         self.engine.action_started.connect(self._on_action)
         self.engine.measurement_ready.connect(self._on_measurement)
@@ -67,6 +69,7 @@ class MainWindow(QMainWindow):
         self.set_theme(self.theme_mode, persist=False)
         self._restore()
         self.show_page("Overview")
+        self.database_session.try_auto_connect()
 
     # Navigation: (section label, page keys). Keys are the page names used
     # everywhere (tests, show_page, --page); labels are what the rail shows.
@@ -430,7 +433,7 @@ class MainWindow(QMainWindow):
             self.show_page("Commissioning")
             event.ignore()
             return
-        if self.pages["Database"].busy:
+        if self.database_session.busy:
             QMessageBox.information(self, "Database busy", "Wait for the database to finish before closing.")
             event.ignore(); return
         motor_test = self.pages["Motor test"]
@@ -451,5 +454,5 @@ class MainWindow(QMainWindow):
             return
         commissioning.close_track()
         motor_test.disconnect_motor()
-        self.pages["Database"].disconnect_database()
+        self.database_session.disconnect()
         self._persist(); event.accept()

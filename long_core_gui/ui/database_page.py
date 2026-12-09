@@ -1,54 +1,42 @@
-"""IRM database page: specimens into the queue, results back to the database.
+"""IRM database page: connection settings, result logging and write history.
 
-Brings together what LabVIEW spread over get_usernames.vi (user list at
-start-up), Discrete Sample Selection_DB.vi and Section Information_DB.vi (Get
-Spec, Limit Specimen, Limit Batch ID, Add2Batch, Update len/area), and
-Save Yes-No.vi with assemble_and_write_DB.vi (DB Yes / DB No after a run).
+Specimens are chosen directly on the Queue page through the shared
+``MainWindow.database_session``. This page owns connection settings,
+``Save Yes-No.vi`` / ``assemble_and_write_DB.vi`` result logging, and the
+per-workspace write history.
 """
 
 from __future__ import annotations
 
 import csv
-import os
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QSplitter,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox,
     QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from ..domain import QueueStep
-from ..domain.models import DomainValidationError
 from ..infrastructure.config import IrmDatabaseSettings
-from ..infrastructure.irm_database import (
-    PASSWORD_ENV, REM_PROP_COLUMNS, IrmDatabase, IrmDatabaseError, Specimen, open_odbc, open_simulated,
+from ..infrastructure.irm_database import PASSWORD_ENV, REM_PROP_COLUMNS, IrmDatabase, Specimen
+from ..services.irm_database import DatabaseLog, RemPropRow, rem_prop_rows
+from .database_session import LIVE, SIMULATED
+from .widgets import (
+    PageHeader,
+    SegmentedControl,
+    WorkPanel,
+    button,
+    chip,
+    configure_table,
+    mono_table_item,
+    notice,
+    set_chip,
+    set_dynamic_property,
 )
-from ..services.irm_database import (
-    DatabaseLog, RemPropRow, fill_from_specimen, rem_prop_rows, specimen_matches, specimen_to_sample,
-)
-from .widgets import PageHeader, SegmentedControl, WorkPanel, button, chip, configure_table, mono_table_item, notice, set_chip
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
-
-SIMULATED, LIVE = "simulated", "live"
-
-
-class _Task(QThread):
-    done = Signal(object, str)
-
-    def __init__(self, work: Callable[[], Any], parent: QWidget) -> None:
-        super().__init__(parent)
-        self.work = work
-
-    def run(self) -> None:
-        try:
-            self.done.emit(self.work(), "")
-        except Exception as exc:  # reported on the page, never raised into Qt
-            self.done.emit(None, str(exc) or type(exc).__name__)
 
 
 def _muted(text: str = "") -> QLabel:
@@ -79,7 +67,10 @@ class ConnectionDialog(QDialog):
         self.connection.setToolTip("ODBC connection string. LabVIEW used the data source irmdb.")
         self.user = QLineEdit(settings.user)
         self.table = QLineEdit(settings.results_table)
-        self.table.setToolTip("Table for result rows (rem_prop_table.vi). The LabVIEW name is not recovered; check it with the database administrator.")
+        self.table.setToolTip(
+            "Table for result rows (rem_prop_table.vi). The LabVIEW name is not recovered; "
+            "check it with the database administrator."
+        )
         self.instrument = QLineEdit(settings.instrument_code)
         self.writes = QCheckBox("Allow writing results to the IRM database")
         self.writes.setChecked(settings.writes_enabled)
@@ -114,34 +105,33 @@ class ConnectionDialog(QDialog):
 
 
 class DatabasePage(QWidget):
-    """Specimens from the IRM database into the queue; results back after a run."""
+    """Connection settings, result logging and write history (shared session)."""
 
-    SPECIMEN_COLUMNS = ("Specimen", "Description", "Batch", "Length (cm)", "Azimuth", "Plunge", "Mass (g)", "Volume (cc)")
-    RESULT_COLUMNS = ("Status", "Specimen", "Owner", "Date", "Time", "Type", "Treatment", "Moment", "Dec", "Inc", "J", "N", "Position (mm)")
+    RESULT_COLUMNS = (
+        "Status", "Specimen", "Owner", "Date", "Time", "Type", "Treatment",
+        "Moment", "Dec", "Inc", "J", "N", "Position (mm)",
+    )
 
     def __init__(self, window: "MainWindow") -> None:
         super().__init__()
         self.window = window
-        self.database: IrmDatabase | None = None
-        self.users: list[str] = []
-        self.specimens: list[Specimen] = []
-        self.shown: list[Specimen] = []
-        self.user = ""
+        self.session = window.database_session
         self.rows: list[RemPropRow] = []
         self.runs: list[dict[str, Any]] = []
         self.log = DatabaseLog(window.repository.directory)
-        self._task: _Task | None = None
-        self._password = ""
+        self._local_status: tuple[str, str] | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(10)
+
         self.header = PageHeader(
             "IRM database",
-            "Bring specimens from the IRM database into the queue, and log results back after a run.",
+            "Connection settings, result logging and write history. Pick specimens on the Queue page.",
         )
-        self.source = SegmentedControl([(SIMULATED, "Simulated"), (LIVE, "IRM database")], SIMULATED)
+        self.source = SegmentedControl([(SIMULATED, "Simulated"), (LIVE, "IRM database")], self.session.source)
         self.source.setToolTip("Simulated: a built-in practice database. IRM database: the lab database over ODBC.")
+        self.source.on_change(self.session.set_source)
         self.settings_button = button("Connection settings...", "tertiary")
         self.settings_button.clicked.connect(self.edit_settings)
         self.connect_button = button("Connect", "primary")
@@ -155,86 +145,34 @@ class DatabasePage(QWidget):
         self.writes_chip = self.header.add_chip(chip())
         outer.addWidget(self.header)
 
-        self.message = _muted("Connect to load the list of users.")
-        outer.addWidget(self.message)
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+        self.message = QLabel("OFFLINE - Connect to load users and log results.")
+        self.message.setObjectName("statusLine")
+        self.message.setWordWrap(True)
+        self.open_queue_button = button("Pick specimens on Queue page", "tertiary")
+        self.open_queue_button.clicked.connect(lambda: self.window.show_page("Queue"))
+        status_row.addWidget(self.message, 1)
+        status_row.addWidget(self.open_queue_button)
+        outer.addLayout(status_row)
 
-        self.view = SegmentedControl([("specimens", "Specimens"), ("results", "Log results"), ("history", "History")], "specimens")
+        self.view = SegmentedControl([("results", "Log results"), ("history", "History")], "results")
         self.view.on_change(self._show_view)
         view_row = QHBoxLayout()
         view_row.addWidget(self.view)
         view_row.addStretch()
         outer.addLayout(view_row)
+
         self.views = QStackedWidget()
-        self.views.addWidget(self._specimens_view())
         self.views.addWidget(self._results_view())
         self.views.addWidget(self._history_view())
         outer.addWidget(self.views, 1)
+
+        self.session.changed.connect(self._on_session_changed)
+        self.session.connection_changed.connect(self._on_connection_changed)
         self.refresh()
 
     # ------------------------------------------------------------------ views
-
-    def _specimens_view(self) -> QWidget:
-        split = QSplitter(Qt.Orientation.Horizontal)
-        split.setChildrenCollapsible(False)
-        users = WorkPanel("Users")
-        self.user_filter = QLineEdit()
-        self.user_filter.setPlaceholderText("Find a user")
-        self.user_filter.setClearButtonEnabled(True)
-        self.user_filter.textChanged.connect(self._fill_users)
-        self.user_list = QListWidget()
-        self.user_list.itemSelectionChanged.connect(self._user_chosen)
-        users.body.addWidget(self.user_filter)
-        users.body.addWidget(self.user_list, 1)
-        users.setMinimumWidth(200)
-        split.addWidget(users)
-
-        panel = WorkPanel("Specimens")
-        self.specimens_panel = panel
-        filters = QHBoxLayout()
-        self.specimen_filter = QLineEdit()
-        self.specimen_filter.setPlaceholderText("Filter by specimen ID or description")
-        self.specimen_filter.setClearButtonEnabled(True)
-        self.specimen_filter.textChanged.connect(self._fill_specimens)
-        self.batch = QComboBox()
-        self.batch.setMinimumWidth(150)
-        self.batch.addItem("All batches", "")
-        self.batch.currentIndexChanged.connect(self._fill_specimens)
-        self.count_chip = chip("0 specimens")
-        filters.addWidget(self.specimen_filter, 1)
-        filters.addWidget(self.batch)
-        filters.addWidget(self.count_chip)
-        panel.body.addLayout(filters)
-        self.specimen_table = QTableWidget(0, len(self.SPECIMEN_COLUMNS))
-        self.specimen_table.setHorizontalHeaderLabels(list(self.SPECIMEN_COLUMNS))
-        configure_table(
-            self.specimen_table, row_height=32, selection_mode=QAbstractItemView.SelectionMode.ExtendedSelection,
-            empty_text="Choose a user to see their specimens.",
-        )
-        header = self.specimen_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.specimen_table.itemSelectionChanged.connect(self._update_specimen_actions)
-        panel.body.addWidget(self.specimen_table, 1)
-        self.template_note = _muted()
-        panel.body.addWidget(self.template_note)
-        actions = QHBoxLayout()
-        self.select_all = button("Select all shown", "tertiary")
-        self.select_all.clicked.connect(self.specimen_table.selectAll)
-        self.fill_button = button("Fill details for queued samples", tooltip=(
-            "Copy orientation, mass, volume and length into queue steps whose sample ID matches (LabVIEW Update len/area)"
-        ))
-        self.fill_button.clicked.connect(self.fill_queue_details)
-        self.add_button = button("Add to queue", "primary")
-        self.add_button.clicked.connect(self.add_selected_to_queue)
-        actions.addWidget(self.select_all)
-        actions.addStretch()
-        actions.addWidget(self.fill_button)
-        actions.addWidget(self.add_button)
-        panel.body.addLayout(actions)
-        split.addWidget(panel)
-        split.setStretchFactor(1, 1)
-        split.setSizes([230, 900])
-        return split
 
     def _results_view(self) -> QWidget:
         panel = WorkPanel("Results for the IRM database")
@@ -290,10 +228,11 @@ class DatabasePage(QWidget):
         return panel
 
     def _show_view(self, key: str) -> None:
-        self.views.setCurrentIndex({"specimens": 0, "results": 1, "history": 2}[key])
-        if key == "results":
+        index = {"results": 0, "history": 1}.get(key, 0)
+        self.views.setCurrentIndex(index)
+        if index == 0:
             self._load_runs()
-        elif key == "history":
+        else:
             self._fill_history()
 
     # ------------------------------------------------------------------ state
@@ -303,79 +242,89 @@ class DatabasePage(QWidget):
         return self.window.config.irm_database
 
     @property
+    def database(self) -> IrmDatabase | None:
+        return self.session.database
+
+    @property
     def busy(self) -> bool:
-        return self._task is not None
+        return self.session.busy
 
     @property
     def connected(self) -> bool:
-        return self.database is not None and self.database.is_open
+        return self.session.connected
+
+    @property
+    def user(self) -> str:
+        return self.session.user
+
+    @property
+    def users(self) -> list[str]:
+        return self.session.users
+
+    @property
+    def specimens(self) -> list[Specimen]:
+        return self.session.specimens
 
     def _target(self) -> str:
-        if self.database is None:
-            return ""
-        return "simulated database" if self.database.simulated else f"IRM database ({self.database.description})"
+        return self.session.target_label()
+
+    def _on_session_changed(self) -> None:
+        if self.session.busy:
+            self._local_status = None
+        self.refresh()
+
+    def _on_connection_changed(self, _connected: bool) -> None:
+        self._local_status = None
+        if self.views.currentIndex() == 0:
+            self._build_rows()
 
     def refresh(self) -> None:
-        connected = self.connected
+        connected = self.session.connected
+        busy = self.session.busy
         self.connect_button.setVisible(not connected)
-        self.connect_button.setEnabled(not self.busy)
+        self.connect_button.setEnabled(not busy)
         self.disconnect_button.setVisible(connected)
-        self.disconnect_button.setEnabled(not self.busy)
-        self.source.setEnabled(not connected and not self.busy)
-        self.settings_button.setEnabled(not self.busy)
-        if self.busy:
-            set_chip(self.connection_chip, "Working", "accent")
-        elif connected:
-            set_chip(self.connection_chip, "Simulated database" if self.database.simulated else "Connected to IRM database",
-                     "accent" if self.database.simulated else "success")
-        else:
-            set_chip(self.connection_chip, "Not connected", "neutral")
-        set_chip(self.user_chip, f"User {self.user}" if self.user else "No user chosen", "accent" if self.user else "neutral")
-        if self.database is not None and self.database.simulated:
+        self.disconnect_button.setEnabled(not busy)
+        self.source.set_value(self.session.source)
+        self.source.setEnabled(not connected and not busy)
+        self.settings_button.setEnabled(not busy)
+
+        chip_text, chip_tone = self.session.connection_chip_state()
+        set_chip(self.connection_chip, chip_text, chip_tone)
+        set_chip(
+            self.user_chip,
+            f"User {self.session.user}" if self.session.user else "No user chosen",
+            "accent" if self.session.user else "neutral",
+        )
+        if self.session.database is not None and self.session.database.simulated:
             set_chip(self.writes_chip, "Practice writes", "neutral")
         elif self.settings.writes_enabled:
             set_chip(self.writes_chip, "Writing results allowed", "warning")
         else:
             set_chip(self.writes_chip, "Writing results off", "neutral")
+
+        if self._local_status is not None and not busy:
+            msg_text, msg_level = self._local_status
+        else:
+            msg_text, msg_level = self.session.prefixed_status()
+        if self.message.text() != msg_text:
+            self.message.setText(msg_text)
+        set_dynamic_property(self.message, "level", msg_level)
+
         self.ask_after_run.blockSignals(True)
         self.ask_after_run.setChecked(self.settings.ask_after_run)
         self.ask_after_run.blockSignals(False)
-        queue = self.window.pages.get("Queue") if hasattr(self.window, "pages") else None
-        summary = queue.step_summary() if queue is not None and hasattr(queue, "step_summary") else ""
-        self.template_note.setText(
-            f"New queue steps use the settings in the Queue page's Add a step form: {summary}." if summary else ""
-        )
-        self._update_specimen_actions()
+
         self._update_write_actions()
-        if self.views.currentIndex() == 1:
+        if self.views.currentIndex() == 0:
             self._load_runs()
-
-    def _update_specimen_actions(self) -> None:
-        selected = len(self._selected_specimens())
-        running = self.window.engine.active
-        self.add_button.setText(f"Add {selected} to queue" if selected else "Add to queue")
-        self.add_button.setEnabled(bool(selected) and not running and not self.busy)
-        self.fill_button.setEnabled(bool(self.specimens) and bool(self.window.queue_steps) and not running)
-        self.select_all.setEnabled(bool(self.shown))
-
-    def _start(self, work: Callable[[], Any], done: Callable[[Any, str], None], message: str) -> None:
-        if self._task is not None:
-            return
-        task = _Task(work, self)
-        self._task = task
-        self.message.setText(message)
-
-        def finished(result, error):
-            self._task = None
-            done(result, error)
-            self.refresh()
-
-        task.done.connect(finished)
-        task.finished.connect(task.deleteLater)
-        self.refresh()
-        task.start()
+        else:
+            self._fill_history()
 
     # ------------------------------------------------------------ connection
+
+    def _prompt_password(self, title: str, prompt: str) -> tuple[str, bool]:
+        return QInputDialog.getText(self, title, prompt, QLineEdit.EchoMode.Password)
 
     def edit_settings(self) -> None:
         dialog = ConnectionDialog(self.settings, self)
@@ -391,166 +340,16 @@ class DatabasePage(QWidget):
         self.refresh()
 
     def connect_database(self) -> None:
-        if self.connected or self.busy:
-            return
-        if self.source.value() == LIVE:
-            settings = self.settings
-            password = self._password or os.environ.get(PASSWORD_ENV, "")
-            if not password:
-                password, ok = QInputDialog.getText(
-                    self, "IRM database", f"Password for {settings.user or 'the database'} on {settings.connection_string}",
-                    QLineEdit.EchoMode.Password,
-                )
-                if not ok:
-                    return
-            self._password = password
-
-            def work():
-                database = open_odbc(settings, password)
-                return database, database.users()
-        else:
-            practice = str(self.window.repository.directory / "practice_database.sqlite")
-
-            def work():
-                database = open_simulated(practice)
-                return database, database.users()
-
-        self._start(work, self._connected, "Connecting...")
-
-    def _connected(self, result, error: str) -> None:
-        if error:
-            self._password = ""
-            self.message.setText(f"Could not connect: {error}")
-            self.window.log_event(f"Database: could not connect: {error}", 30)
-            return
-        self.database, self.users = result
-        self.message.setText(f"Connected to the {self._target()}. {len(self.users)} users. Choose one to see their specimens.")
-        self.window.log_event(f"Database: connected to the {self._target()}")
-        self._fill_users()
+        self._local_status = None
+        self.session.connect(self.source.value(), password_prompt=self._prompt_password)
 
     def disconnect_database(self) -> None:
-        if self.busy:
-            return
-        if self.database is not None:
-            self.database.close()
-        self.database = None
-        self.users, self.specimens, self.shown, self.user = [], [], [], ""
-        self.user_list.clear()
-        self._fill_specimens()
-        self.message.setText("Disconnected.")
-        self.refresh()
-
-    # ------------------------------------------------------------- specimens
-
-    def _fill_users(self) -> None:
-        text = self.user_filter.text().strip().casefold()
-        self.user_list.blockSignals(True)
-        self.user_list.clear()
-        for name in self.users:
-            if not text or text in name.casefold():
-                item = QListWidgetItem(name)
-                self.user_list.addItem(item)
-                if name == self.user:
-                    item.setSelected(True)
-        self.user_list.blockSignals(False)
-
-    def _user_chosen(self) -> None:
-        items = self.user_list.selectedItems()
-        if items:
-            self.choose_user(items[0].text())
+        self._local_status = None
+        self.session.disconnect()
 
     def choose_user(self, name: str) -> None:
-        if not self.connected or self.busy or not name:
-            return
-        database = self.database
-        self._start(lambda: (name, database.specimens(name)), self._specimens_loaded, f"Loading specimens for {name}...")
-
-    def _specimens_loaded(self, result, error: str) -> None:
-        if error:
-            self.message.setText(f"Could not load specimens: {error}")
-            return
-        self.user, self.specimens = result
-        batches = sorted({s.batch_id for s in self.specimens if s.batch_id}, key=str.casefold)
-        self.batch.blockSignals(True)
-        self.batch.clear()
-        self.batch.addItem("All batches", "")
-        for name in batches:
-            self.batch.addItem(name, name)
-        self.batch.blockSignals(False)
-        self.specimens_panel.title.setText(f"Specimens of {self.user}")
-        self.message.setText(
-            f"{len(self.specimens)} specimens for {self.user}. Select the ones to measure, then Add to queue."
-            if self.specimens else f"No specimens are registered to {self.user}."
-        )
-        self._fill_specimens()
-
-    def _fill_specimens(self) -> None:
-        batch = self.batch.currentData() or ""
-        self.shown = [s for s in self.specimens if specimen_matches(s, self.specimen_filter.text(), batch)]
-        table = self.specimen_table
-        table.setRowCount(len(self.shown))
-        for row, specimen in enumerate(self.shown):
-            values = (
-                specimen.specimen_id, specimen.description, specimen.batch_id, _number(specimen.length_cm),
-                _number(specimen.azimuth_deg), _number(specimen.plunge_deg), _number(specimen.mass_g, 2),
-                _number(specimen.volume_cc, 2),
-            )
-            tip = "\n".join(f"{key}: {'' if value is None else value}" for key, value in specimen.raw.items())
-            for col, text in enumerate(values):
-                item = mono_table_item(text, align_right=True) if col >= 3 else QTableWidgetItem(text)
-                item.setToolTip(tip)
-                table.setItem(row, col, item)
-        total = len(self.specimens)
-        set_chip(self.count_chip, f"{len(self.shown)} of {total} specimens" if len(self.shown) != total else f"{total} specimens")
-        self._update_specimen_actions()
-
-    def _selected_specimens(self) -> list[Specimen]:
-        rows = sorted({index.row() for index in self.specimen_table.selectedIndexes()})
-        return [self.shown[row] for row in rows if row < len(self.shown)]
-
-    def add_selected_to_queue(self) -> None:
-        if self.window.engine.active:
-            return
-        queue = self.window.pages["Queue"]
-        steps: list[QueueStep] = []
-        notes: list[str] = []
-        for specimen in self._selected_specimens():
-            sample, warnings = specimen_to_sample(specimen)
-            notes += [f"{specimen.specimen_id}: {w}" for w in warnings]
-            try:
-                steps.append(queue.step_for_sample(sample))
-            except (DomainValidationError, ValueError) as exc:
-                QMessageBox.warning(self, "Check the Queue form", f"The Add a step settings on the Queue page are not valid: {exc}")
-                return
-        if not steps:
-            return
-        self.window.queue_steps.extend(steps)
-        self.specimen_table.clearSelection()
-        text = f"Added {len(steps)} specimen{'s' if len(steps) != 1 else ''} of {self.user} to the queue."
-        if notes:
-            text += " Not copied: " + "; ".join(notes)
-        self.message.setText(text)
-        self.window.changed(f"Database: added {len(steps)} specimen{'s' if len(steps) != 1 else ''} of {self.user} to the queue")
-
-    def fill_queue_details(self) -> None:
-        by_id = {s.specimen_id: s for s in self.specimens}
-        updated = 0
-        steps = list(self.window.queue_steps)
-        for index, step in enumerate(steps):
-            specimen = by_id.get(step.sample.sample_id)
-            if specimen is None:
-                continue
-            sample = fill_from_specimen(step.sample, specimen)
-            if sample != step.sample:
-                steps[index] = replace(step, sample=sample)
-                updated += 1
-        if updated:
-            self.window.queue_steps[:] = steps
-            self.window.changed(f"Database: filled details for {updated} queue steps")
-        self.message.setText(
-            f"Filled details for {updated} queue step{'s' if updated != 1 else ''} from {self.user}'s specimens."
-            if updated else "No queued sample IDs match these specimens, or their details are already filled."
-        )
+        self._local_status = None
+        self.session.choose_user(name)
 
     # --------------------------------------------------------------- results
 
@@ -565,7 +364,10 @@ class DatabasePage(QWidget):
         for record in self.runs:
             started = str(record.get("started_at", ""))[:16].replace("T", " ")
             mode = "simulated" if record.get("mode") == "simulation" else "live"
-            self.run_choice.addItem(f"{started}, {str(record.get('state', '')).lower()}, {mode}, run {str(record['run_id'])[:8]}", record["run_id"])
+            self.run_choice.addItem(
+                f"{started}, {str(record.get('state', '')).lower()}, {mode}, run {str(record['run_id'])[:8]}",
+                record["run_id"],
+            )
         index = self.run_choice.findData(current) if current else 0
         self.run_choice.setCurrentIndex(max(0, index))
         self.run_choice.blockSignals(False)
@@ -585,7 +387,7 @@ class DatabasePage(QWidget):
                 self.rows = rem_prop_rows(run, results, self.settings)
             except (ValueError, KeyError, TypeError) as exc:
                 self.rows = []
-                self.message.setText(f"Could not prepare rows for this run: {exc}")
+                self._local_status = (f"ERROR - Could not prepare rows for this run: {exc}", "error")
         written = self.log.written_keys(self._target())
         table = self.result_table
         table.setRowCount(len(self.rows))
@@ -617,7 +419,7 @@ class DatabasePage(QWidget):
             return "Choose a run with sample measurements."
         if not self._new_rows():
             return "Every row of this run is already in the database."
-        if not self.database.simulated:
+        if self.database is not None and not self.database.simulated:
             if not self.settings.writes_enabled:
                 return "Writing to the IRM database is off. Turn it on in Connection settings."
             if run.get("mode") == "simulation":
@@ -641,7 +443,13 @@ class DatabasePage(QWidget):
             self.window.changed(f"Database: {'offer' if checked else 'do not offer'} to log results after each run")
 
     def _ask(self, title: str, text: str, details: str) -> bool:
-        box = QMessageBox(QMessageBox.Icon.Question, title, text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        box = QMessageBox(
+            QMessageBox.Icon.Question,
+            title,
+            text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            self,
+        )
         box.button(QMessageBox.StandardButton.Yes).setText("Write")
         box.button(QMessageBox.StandardButton.No).setText("Cancel")
         box.setDefaultButton(QMessageBox.StandardButton.No)
@@ -653,6 +461,8 @@ class DatabasePage(QWidget):
             return
         rows = self._new_rows()
         run = self._run()
+        if run is None:
+            return
         table = self.settings.results_table
         target = self._target()
         samples = sorted({row.sample_id for row in rows})
@@ -663,20 +473,30 @@ class DatabasePage(QWidget):
             "Specimens: " + ", ".join(samples) + "\n\nColumns: " + ", ".join(REM_PROP_COLUMNS),
         ):
             return
-        database = self.database
-        self._start(lambda: database.insert_rows(table, [row.values for row in rows]),
-                    lambda result, error: self._written(run, rows, table, target, result, error),
-                    f"Writing {len(rows)} rows...")
+        self.session.insert_rows(
+            table,
+            [row.values for row in rows],
+            lambda result, error: self._written(run, rows, table, target, result, error),
+            f"Writing {len(rows)} rows...",
+        )
 
     def _written(self, run, rows, table, target, result, error: str) -> None:
-        self.log.record(run_id=str(run.get("run_id")), table=table, target=target,
-                        keys=[row.key for row in rows], ok=not error, error=error)
+        self.log.record(
+            run_id=str(run.get("run_id")),
+            table=table,
+            target=target,
+            keys=[row.key for row in rows],
+            ok=not error,
+            error=error,
+        )
         if error:
-            self.message.setText(f"Nothing was written: {error}")
+            self._local_status = (f"ERROR - Nothing was written: {error}", "error")
             self.window.log_event(f"Database: write failed: {error}", 40)
         else:
-            self.message.setText(f"Wrote {result} rows to the {target}, table {table}.")
-            self.window.log_event(f"Database: wrote {result} rows for run {str(run.get('run_id'))[:8]} to the {target}")
+            self._local_status = (f"READY - Wrote {result} rows to the {target}, table {table}.", "ready")
+            self.window.log_event(
+                f"Database: wrote {result} rows for run {str(run.get('run_id'))[:8]} to the {target}"
+            )
         self._build_rows()
         self._fill_history()
 
@@ -684,7 +504,9 @@ class DatabasePage(QWidget):
         if not self.rows:
             return
         run = self._run() or {}
-        path, _ = QFileDialog.getSaveFileName(self, "Export rows", f"rem_prop_{str(run.get('run_id', 'run'))[:8]}.csv", "CSV files (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export rows", f"rem_prop_{str(run.get('run_id', 'run'))[:8]}.csv", "CSV files (*.csv)"
+        )
         if path:
             self.export_rows_to(path)
 
@@ -693,7 +515,8 @@ class DatabasePage(QWidget):
             writer = csv.DictWriter(handle, fieldnames=list(REM_PROP_COLUMNS))
             writer.writeheader()
             writer.writerows(row.values for row in self.rows)
-        self.message.setText(f"Exported {len(self.rows)} rows to {path}.")
+        self._local_status = (f"READY - Exported {len(self.rows)} rows to {path}.", "ready")
+        self.refresh()
 
     def offer_after_run(self, run_id: str) -> None:
         """Save Yes-No.vi: after a run, offer to log its results (DB Yes / DB No)."""
@@ -708,7 +531,7 @@ class DatabasePage(QWidget):
             return
         self.window.show_page("Database")
         self.view.set_value("results")
-        self.views.setCurrentIndex(1)
+        self.views.setCurrentIndex(0)
         self.write_rows()
 
     # --------------------------------------------------------------- history
@@ -719,8 +542,10 @@ class DatabasePage(QWidget):
         table.setRowCount(len(entries))
         for row, entry in enumerate(entries):
             cells = (
-                str(entry.get("time", ""))[:19].replace("T", " "), str(entry.get("run_id", ""))[:8],
-                str(entry.get("rows", "")), f"{entry.get('target', '')}, table {entry.get('table', '')}",
+                str(entry.get("time", ""))[:19].replace("T", " "),
+                str(entry.get("run_id", ""))[:8],
+                str(entry.get("rows", "")),
+                f"{entry.get('target', '')}, table {entry.get('table', '')}",
                 "Written" if entry.get("ok") else f"Failed: {entry.get('error', '')}",
             )
             for col, text in enumerate(cells):

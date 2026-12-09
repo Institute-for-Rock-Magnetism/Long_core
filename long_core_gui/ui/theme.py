@@ -388,6 +388,23 @@ QLabel#fieldLabel { color: __ink_secondary__; font-size: 12px; font-weight: 600;
 QLabel#monoValue { color: __ink_strong__; font-family: "Cascadia Mono", "Consolas"; font-size: 12px; }
 QLabel#monoStatus { color: __ink__; font-family: "Cascadia Mono", "Consolas"; font-size: 12px; }
 QLabel#mutedNote, QLabel#secondaryText { color: __ink_secondary__; font-size: 12px; }
+QLabel#statusLine { color: __ink_secondary__; font-size: 12px; font-weight: 600; }
+QLabel#statusLine[level="ready"] { color: __success__; }
+QLabel#statusLine[level="working"] { color: __accent__; }
+QLabel#statusLine[level="warning"] { color: __warning__; }
+QLabel#statusLine[level="error"] { color: __danger__; }
+QLabel#stepBadge {
+    color: __accent__; background: __accent_soft__; border-radius: 9px;
+    min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px;
+    font-size: 11px; font-weight: 700;
+}
+QLabel#stepPreview {
+    color: __ink__; background: __neutral_soft__; border-radius: 8px;
+    padding: 5px 9px; font-size: 12px;
+}
+QLabel#stepPreview[level="warning"] { color: __warning__; background: __warning_soft__; }
+QLabel#detailKey { color: __ink_secondary__; font-size: 11px; font-weight: 600; }
+QLabel#detailValue { color: __ink__; font-size: 12px; }
 QLabel#emptyOverlay { color: __ink_secondary__; font-size: 13px; padding: 18px; background: transparent; }
 QLabel#runStateValue { color: __ink__; font-size: 22px; font-weight: 700; }
 QLabel#runStateValue[stateKind="running"] { color: __accent__; }
