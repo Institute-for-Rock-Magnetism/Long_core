@@ -19,14 +19,12 @@ from ..infrastructure.irm_database import (
     IrmDatabase,
     Specimen,
     open_odbc,
-    open_simulated,
 )
 
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
 
-SIMULATED, LIVE = "simulated", "live"
 LAST_USER_SETTING_KEY = "database/last_user"
 LAST_LOGIN_SETTING_KEY = "database/last_login"
 
@@ -247,12 +245,11 @@ class DatabaseSession(QObject):
         super().__init__(window)
         self._window = window
         self.database: IrmDatabase | None = None
-        self.source: str = SIMULATED
         self.users: list[str] = []
         self.user: str = ""
         self.specimens: list[Specimen] = []
         self._specimens_by_id: dict[str, Specimen] = {}
-        self.last_message: str = "Connect to load users and browse specimens."
+        self.last_message: str = "Sign in to the IRM database to browse specimens."
         self.last_level: str = "neutral"
         self._task: _Task | None = None
         self.login: str = ""  # database login of the signed-in person (IRM database only)
@@ -276,10 +273,6 @@ class DatabaseSession(QObject):
     def is_simulated(self) -> bool:
         return self.database is not None and self.database.simulated
 
-    @property
-    def practice_path(self) -> str:
-        return str(self._window.repository.directory / "practice_database.sqlite")
-
     # --------------------------------------------------------------- helpers
 
     def target_label(self) -> str:
@@ -293,7 +286,7 @@ class DatabaseSession(QObject):
             return ("Working", "accent")
         if self.connected:
             if self.database is not None and self.database.simulated:
-                return ("Practice database", "accent")
+                return ("Test database", "accent")  # tests only: a stand-in, never written to the lab
             return (f"IRM database: {self.login}" if self.login else "IRM database", "success")
         return ("Not connected", "neutral")
 
@@ -318,13 +311,6 @@ class DatabaseSession(QObject):
         if not key:
             return None
         return self._specimens_by_id.get(key)
-
-    def set_source(self, source: str) -> None:
-        if source not in (SIMULATED, LIVE) or self.connected or self.busy:
-            return
-        if self.source != source:
-            self.source = source
-            self.changed.emit()
 
     def set_message(self, text: str, level: str = "neutral") -> None:
         self.last_message = text
@@ -423,51 +409,36 @@ class DatabaseSession(QObject):
 
     def connect(
         self,
-        source: str | None = None,
         *,
         credentials_prompt: CredentialsPrompt | None = None,
         auto_choose_user: str = "",
     ) -> bool:
-        """Connect; the IRM database asks each person for their own login and password.
+        """Sign in to the IRM database with the person's own login and password.
 
         The password goes to the connection attempt only; it is not kept.
         """
-        if self.connected or self.busy:
+        if self.connected or self.busy or credentials_prompt is None:
             return False
-        target = source if source in (SIMULATED, LIVE) else self.source
-        self.source = target
-        if target == LIVE:
-            if credentials_prompt is None:
-                return False
-            credentials = credentials_prompt(self.default_login(), self.settings.connection_string)
-            if credentials is None or not credentials.login.strip() or not credentials.password:
-                return False
-            login = credentials.login.strip()
-            self._attempted_login = login
-            self._remember_login(login, credentials.remember_login)
-            settings = replace(self.settings, user=login)
-            password = credentials.password
-            del credentials
+        credentials = credentials_prompt(self.default_login(), self.settings.connection_string)
+        if credentials is None or not credentials.login.strip() or not credentials.password:
+            return False
+        login = credentials.login.strip()
+        self._attempted_login = login
+        self._remember_login(login, credentials.remember_login)
+        settings = replace(self.settings, user=login)
+        password = credentials.password
+        del credentials
 
-            def work():
-                database = open_odbc(settings, password)
-                return database, database.users()
+        def work():
+            database = open_odbc(settings, password)
+            return database, database.users()
 
-            # The person signing in is usually also the specimen owner.
-            choose = auto_choose_user or login
-        else:
-            login = ""
-            practice = self.practice_path
-            choose = auto_choose_user
-
-            def work():
-                database = open_simulated(practice)
-                return database, database.users()
-
+        # The person signing in is usually also the specimen owner.
+        choose = auto_choose_user or login
         return self.run_task(
             work,
             lambda result, error: self._on_connected(result, error, choose, login),
-            "Signing in..." if target == LIVE else "Connecting...",
+            "Signing in...",
         )
 
     def _on_connected(self, result: Any, error: str, auto_choose_user: str, login: str = "") -> None:
@@ -529,7 +500,7 @@ class DatabaseSession(QObject):
         self.specimens = []
         self._specimens_by_id = {}
         self.user = ""
-        self.set_message("Signed out." if self.source == LIVE else "Disconnected.", "neutral")
+        self.set_message("Signed out.", "neutral")
         self.connection_changed.emit(False)
         self.users_changed.emit()
         self.specimens_changed.emit()

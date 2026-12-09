@@ -22,12 +22,10 @@ from ..infrastructure.config import IrmDatabaseSettings
 from ..infrastructure.irm_database import REM_PROP_COLUMNS, IrmDatabase, Specimen
 from ..services.irm_database import DatabaseLog, RemPropRow, rem_prop_rows
 from .database_login import ask_credentials
-from .database_session import LIVE, SIMULATED
 from .dock_layout import LAYOUT_VERSION, DockArea, settings_for
 from .widgets import (
     DockPanelBody,
     PageHeader,
-    SegmentedControl,
     button,
     chip,
     configure_table,
@@ -155,20 +153,16 @@ class DatabasePage(QWidget):
             "IRM database",
             "Connection settings, result logging and write history. Pick specimens on the Queue page.",
         )
-        self.source = SegmentedControl([(SIMULATED, "Simulated"), (LIVE, "IRM database")], self.session.source)
-        self.source.setToolTip("Simulated: a built-in practice database. IRM database: the lab database over ODBC.")
-        self.source.on_change(self.session.set_source)
         self.settings_button = button("Connection settings...", "tertiary")
         self.settings_button.clicked.connect(self.edit_settings)
         self.panels_button = panels_button(self.dock_area)
-        self.connect_button = button("Connect", "primary")
+        self.connect_button = button("Sign in...", "primary", tooltip="Sign in to the IRM lab database with your own user name and password")
         self.connect_button.clicked.connect(self.connect_database)
-        self.disconnect_button = button("Disconnect")
+        self.disconnect_button = button("Sign out")
         self.disconnect_button.clicked.connect(self.disconnect_database)
         for control in (
             self.settings_button,
             self.panels_button,
-            self.source,
             self.disconnect_button,
             self.connect_button,
         ):
@@ -180,7 +174,7 @@ class DatabasePage(QWidget):
 
         status_row = QHBoxLayout()
         status_row.setSpacing(8)
-        self.message = QLabel("OFFLINE - Connect to load users and log results.")
+        self.message = QLabel("OFFLINE - Sign in to the IRM database to log results.")
         self.message.setObjectName("statusLine")
         self.message.setWordWrap(True)
         self.open_queue_button = button("Pick specimens on Queue page", "tertiary")
@@ -344,14 +338,10 @@ class DatabasePage(QWidget):
     def refresh(self) -> None:
         connected = self.session.connected
         busy = self.session.busy
-        self.connect_button.setText("Sign in..." if self.source.value() == LIVE else "Connect")
         self.connect_button.setVisible(not connected)
         self.connect_button.setEnabled(not busy)
-        self.disconnect_button.setText("Sign out" if connected and not self.session.is_simulated else "Disconnect")
         self.disconnect_button.setVisible(connected)
         self.disconnect_button.setEnabled(not busy)
-        self.source.set_value(self.session.source)
-        self.source.setEnabled(not connected and not busy)
         self.settings_button.setEnabled(not busy)
 
         chip_text, chip_tone = self.session.connection_chip_state()
@@ -362,7 +352,7 @@ class DatabasePage(QWidget):
             "accent" if self.session.user else "neutral",
         )
         if self.session.database is not None and self.session.database.simulated:
-            set_chip(self.writes_chip, "Practice writes", "neutral")
+            set_chip(self.writes_chip, "Test writes", "neutral")
         elif self.settings.writes_enabled:
             set_chip(self.writes_chip, "Writing results allowed", "warning")
         else:
@@ -401,7 +391,7 @@ class DatabasePage(QWidget):
 
     def connect_database(self) -> None:
         self._local_status = None
-        self.session.connect(self.source.value(), credentials_prompt=ask_credentials(self))
+        self.session.connect(credentials_prompt=ask_credentials(self))
 
     def disconnect_database(self) -> None:
         self._local_status = None
@@ -474,7 +464,7 @@ class DatabasePage(QWidget):
         """Why the Write button is unavailable, in words; empty when writing is possible."""
         run = self._run()
         if not self.connected:
-            return "Connect to a database to write results."
+            return "Sign in to the IRM database to write results."
         if run is None or not self.rows:
             return "Choose a run with sample measurements."
         if not self._new_rows():

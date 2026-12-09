@@ -51,6 +51,17 @@ class DatabaseWorkflowTests(unittest.TestCase):
             settings=self.ui_settings,
         )
         self.session = self.window.database_session
+        # The IRM database is reached only by signing in; tests sign in to a
+        # stand-in (marked simulated, so nothing is written to the lab database).
+        self.stand_in = lambda: open_simulated()
+        prompt = lambda *_a: Credentials("tester", "pw", False)
+        for target in ("long_core_gui.ui.pages.ask_credentials", "long_core_gui.ui.database_page.ask_credentials"):
+            patcher = patch(target, return_value=prompt)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch("long_core_gui.ui.database_session.open_odbc", side_effect=lambda *_a, **_k: self.stand_in())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.queue: QueuePage = self.window.pages["Queue"]
         self.db_page: DatabasePage = self.window.pages["Database"]
         self.window.show_page("Queue")
@@ -82,8 +93,8 @@ class DatabaseWorkflowTests(unittest.TestCase):
 
     def test_queue_connect_choose_user_filter_and_add_from_database(self):
         self.connect()
-        self.assertEqual(self.queue.db_chip.text(), "Practice database")
-        self.assertEqual(self.db_page.connection_chip.text(), "Practice database")
+        self.assertEqual(self.queue.db_chip.text(), "Test database")
+        self.assertEqual(self.db_page.connection_chip.text(), "Test database")
         users = [self.queue.user_picker.itemText(i) for i in range(self.queue.user_picker.count())]
         self.assertEqual(users, ["demo", "demo_student", "teaching"])
 
@@ -188,10 +199,9 @@ class DatabaseWorkflowTests(unittest.TestCase):
             ("NEG-1", "Negative mass sample", 2.0, "BAD", None, None, None, None, -0.01, 10.0, "demo"),
             ("PH-1", "Placeholder mass sample", 2.2, "PLACE", 90.0, 10.0, None, None, 1000.0, 10.6, "demo"),
         )
-        practice_db = open_simulated(None, users=("demo",), specimens=custom_specimens)
-        with patch("long_core_gui.ui.database_session.open_simulated", return_value=practice_db):
-            self.connect()
-            self.choose("demo")
+        self.stand_in = lambda: open_simulated(None, users=("demo",), specimens=custom_specimens)
+        self.connect()
+        self.choose("demo")
 
         rows_by_id = {self.queue.specimen_table.item(r, 0).text(): r for r in range(self.queue.specimen_table.rowCount())}
         tiny_row = rows_by_id["TINY-1"]
@@ -273,16 +283,13 @@ class DatabaseWorkflowTests(unittest.TestCase):
             return Credentials(login, password, remember) if login is not None else None
 
         with patch(f"{module}.ask_credentials", return_value=prompt),                 patch("long_core_gui.ui.database_session.open_odbc", side_effect=fake_open):
-            if page is self.queue:
-                self.queue.db_source.setCurrentIndex(self.queue.db_source.findData("live"))
-            else:
-                self.db_page.source.set_value("live")
             page.connect_database()
             pump_until(lambda: not self.session.busy)
         return seen, asked
 
     def test_each_person_signs_in_with_their_own_login(self):
-        self.assertEqual(self.queue.connect_button.text(), "Connect")
+        self.assertEqual(self.queue.connect_button.text(), "Sign in...")
+        self.assertFalse(hasattr(self.queue, "db_source"))  # no practice database to pick
         opened, asked = self.sign_in(self.queue, "demo_student", "s3cret")
         self.assertEqual(opened, [("demo_student", "s3cret")])
         self.assertTrue(self.session.connected)

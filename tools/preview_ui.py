@@ -25,7 +25,10 @@ from long_core_gui.infrastructure import ApplicationConfig
 from long_core_gui.infrastructure.config import IrmDatabaseSettings
 from long_core_gui.services import WorkspaceRepository
 from long_core_gui.services.updates import InstrumentUpdater, update_config
-from long_core_gui.ui.database_session import SIMULATED
+from unittest.mock import patch
+
+from long_core_gui.infrastructure.irm_database import open_simulated
+from long_core_gui.ui.database_login import Credentials
 from long_core_gui.ui.main_window import MainWindow
 from long_core_gui.ui.theme import APP_STYLE, DARK_THEME, LIGHT_THEME
 
@@ -69,10 +72,11 @@ def main():
         window.set_theme(args.theme, persist=False)
         window.show()
 
-        # Connect simulated database and choose user 'demo'.
+        # Sign in to a stand-in for the IRM database (never the real one) and choose user 'demo'.
         session = window.database_session
-        session.connect(SIMULATED)
-        _pump_until(app, lambda: not session.busy)
+        with patch("long_core_gui.ui.database_session.open_odbc", side_effect=lambda *_a, **_k: open_simulated()):
+            session.connect(credentials_prompt=lambda *_a: Credentials("preview", "preview", False))
+            _pump_until(app, lambda: not session.busy)
         session.choose_user("demo")
         _pump_until(app, lambda: not session.busy)
 

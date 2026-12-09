@@ -28,8 +28,6 @@ from ..infrastructure.legacy_settings import LegacySettings
 from ..services.irm_database import fill_from_specimen, specimen_matches, specimen_to_sample
 from .database_login import ask_credentials
 from .database_session import (
-    LIVE,
-    SIMULATED,
     format_length,
     format_mass,
     format_orientation,
@@ -355,12 +353,6 @@ class QueuePage(QWidget):
             "Queue",
             "Pick specimens from the database, set step defaults, and review the queue.",
         )
-        self.db_source = QComboBox()
-        self.db_source.addItem("Practice database", SIMULATED)
-        self.db_source.addItem("IRM database", LIVE)
-        self.db_source.setToolTip("Practice database: built-in SQLite stand-in. IRM database: lab database over ODBC.")
-        self.db_source.currentIndexChanged.connect(self._on_source_changed)
-
         self.user_label = _field_label("User")
         self.user_picker = QComboBox()
         self.user_picker.setEditable(True)
@@ -379,9 +371,9 @@ class QueuePage(QWidget):
         self.user_picker.setCompleter(completer)
         self.user_picker.activated.connect(self._on_user_activated)
 
-        self.connect_button = button("Connect", "secondary")
+        self.connect_button = button("Sign in...", "secondary", tooltip="Sign in to the IRM lab database with your own user name and password")
         self.connect_button.clicked.connect(self.connect_database)
-        self.disconnect_button = button("Disconnect", "tertiary")
+        self.disconnect_button = button("Sign out", "tertiary")
         self.disconnect_button.clicked.connect(self.disconnect_database)
         self.database_settings_button = button(
             "Database...",
@@ -427,7 +419,6 @@ class QueuePage(QWidget):
         )
         self.start_run_button.clicked.connect(self.window.start_run)
         for control in (
-            self.db_source,
             self.user_label,
             self.user_picker,
             self.disconnect_button,
@@ -523,7 +514,7 @@ class QueuePage(QWidget):
             row_height=24,
             selection_mode=QAbstractItemView.SelectionMode.ExtendedSelection,
             stretch=False,
-            empty_text="Not connected. Connect above to browse specimens, or switch to Type an ID.",
+            empty_text="Not signed in. Sign in above to browse specimens, or switch to Type an ID.",
         )
         spec_header = self.specimen_table.horizontalHeader()
         spec_header.setMinimumSectionSize(48)
@@ -536,7 +527,7 @@ class QueuePage(QWidget):
 
         footer = QHBoxLayout()
         footer.setSpacing(6)
-        self.db_status = QLabel("OFFLINE - Connect to load users and browse specimens.")
+        self.db_status = QLabel("OFFLINE - Sign in to the IRM database to browse specimens.")
         self.db_status.setObjectName("statusLine")
         self.db_status.setWordWrap(True)
         self.select_all_button = button("Select all shown", "tertiary")
@@ -831,15 +822,9 @@ class QueuePage(QWidget):
 
     # ------------------------------------------------------- database strip
 
-    def _on_source_changed(self) -> None:
-        source = self.db_source.currentData()
-        if source:
-            self.session.set_source(source)
-
     def connect_database(self) -> None:
         self._last_action_status = None
-        source = self.db_source.currentData() or SIMULATED
-        self.session.connect(source, credentials_prompt=ask_credentials(self))
+        self.session.connect(credentials_prompt=ask_credentials(self))
 
     def disconnect_database(self) -> None:
         self._last_action_status = None
@@ -921,19 +906,8 @@ class QueuePage(QWidget):
         busy = self.session.busy
         running = self.window.engine.active
 
-        self.db_source.blockSignals(True)
-        idx = self.db_source.findData(self.session.source)
-        if idx >= 0:
-            self.db_source.setCurrentIndex(idx)
-        self.db_source.blockSignals(False)
-        self.db_source.setVisible(not connected)
-        self.db_source.setEnabled(not connected and not busy and not running)
-
-        live = (self.db_source.currentData() or SIMULATED) == LIVE
-        self.connect_button.setText("Sign in..." if live else "Connect")
         self.connect_button.setVisible(not connected)
         self.connect_button.setEnabled(not busy and not running)
-        self.disconnect_button.setText("Sign out" if connected and not self.session.is_simulated else "Disconnect")
         self.disconnect_button.setVisible(connected)
         self.disconnect_button.setEnabled(not busy and not running)
 
@@ -973,7 +947,7 @@ class QueuePage(QWidget):
         if self.session.busy:
             overlay.set_text("Loading specimens from the database...")
         elif not self.session.connected:
-            overlay.set_text("Not connected to a database. Connect above to browse specimens, or switch to Type an ID.")
+            overlay.set_text("Not signed in to the IRM database. Sign in above to browse specimens, or switch to Type an ID.")
         elif not self.session.user:
             overlay.set_text("Choose a user above to load their specimens.")
         elif not self.session.specimens:
