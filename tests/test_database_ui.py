@@ -313,7 +313,6 @@ class DatabaseWorkflowTests(unittest.TestCase):
     def test_log_results_to_the_simulated_database_once(self):
         run_id = self._completed_run()
         self.window.show_page("Database")
-        self.db_page.view.set_value("results")
         self.db_page._show_view("results")
         self.assertEqual(self.db_page.run_choice.currentData(), run_id)
         self.assertEqual(self.db_page.result_table.rowCount(), 1)
@@ -383,6 +382,36 @@ class DatabaseWorkflowTests(unittest.TestCase):
         self.session._task = None
         self.window.close()
         self.assertFalse(self.session.connected)
+
+    def test_view_results_button_disabled_without_show_sample_and_calls_stub_when_present(self):
+        self.connect()
+        self.choose("demo")
+        self.queue.specimen_table.selectRow(0)
+        selected_id = self.queue.shown[0].specimen_id
+        self.assertFalse(hasattr(self.window.pages["Plots"], "show_sample"))
+        self.assertFalse(self.queue.view_results_button.isEnabled())
+        self.assertEqual(self.queue.view_results_button.toolTip(), "Results view not available")
+
+        # Also disabled when a queue row is selected and show_sample is missing.
+        self.queue.add_selected_to_queue()
+        self.queue.table.selectRow(0)
+        self.assertFalse(self.queue.view_results_button.isEnabled())
+        self.assertEqual(self.queue.view_results_button.toolTip(), "Results view not available")
+
+        # When the Results/Plots page gains show_sample(sample_id), the button enables and calls it.
+        seen: list[str] = []
+        with patch.object(self.window.pages["Plots"], "show_sample", side_effect=seen.append, create=True):
+            self.queue.refresh()
+            self.assertTrue(self.queue.view_results_button.isEnabled())
+            self.queue.view_results_button.click()
+            self.assertEqual(seen, [selected_id])
+
+            # Works for a selected specimen row as well.
+            self.queue.specimen_table.selectRow(1)
+            second_id = self.queue.shown[1].specimen_id
+            self.assertTrue(self.queue.view_results_button.isEnabled())
+            self.queue.view_results_button.click()
+            self.assertEqual(seen, [selected_id, second_id])
 
 
 if __name__ == "__main__":

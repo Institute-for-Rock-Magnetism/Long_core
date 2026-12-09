@@ -39,12 +39,14 @@ from .database_session import (
     specimen_field_warning,
     specimen_issues,
 )
+from .dock_layout import LAYOUT_VERSION, DockArea, settings_for
 from .icons import small_icon
 from .plot_widget import MeasurementPlots
 from .recipe_dialog import RecipeDialog
 from .theme import palette_for, style_token
 from .twin.compact import RunTwinPanel
 from .widgets import (
+    DockPanelBody,
     MetricCard,
     PageHeader,
     SegmentedControl,
@@ -54,6 +56,8 @@ from .widgets import (
     configure_table,
     mono_table_item,
     notice,
+    panels_button,
+    polish_dock_tabs,
     set_chip,
     set_dynamic_property,
     set_status_pill,
@@ -172,16 +176,6 @@ def _format_step_compact(step: QueueStep) -> str:
         else:
             parts.append(treat)
     return ", ".join(parts) if parts else "No action"
-
-
-def _step_panel(number: int, title: str, *, margins: int = 10) -> WorkPanel:
-    """WorkPanel with a numbered badge in its header (1 Samples, 2 Steps, 3 Review)."""
-    panel = WorkPanel(title, margins=margins)
-    badge = QLabel(str(number))
-    badge.setObjectName("stepBadge")
-    badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    panel.header.insertWidget(0, badge)
-    return panel
 
 
 def _set_status_line(label: QLabel, text: str, level: str = "neutral") -> None:
@@ -336,14 +330,16 @@ class QueuePage(QWidget):
 
     SPECIMEN_COLUMNS = ("Specimen", "Description", "Batch", "Length", "Mass", "Az / Pl")
     QUEUE_COLUMNS = ("#", "Sample", "Source", "Owner", "Step")
-    NARROW_BREAKPOINT = 920
+    COMPACT_WINDOW_WIDTH = 1240
+    COMPACT_WINDOW_HEIGHT = 780
 
     def __init__(self, window: "MainWindow") -> None:
         super().__init__()
         self.window = window
         self.session = window.database_session
         self.shown: list[Specimen] = []
-        self._narrow: bool | None = None
+        self._compact_docks: bool | None = None
+        self._custom_layout = False
         self._last_action_status: tuple[str, str] | None = None
         self._detail_mode: str = "none"  # "specimen" | "queue" | "manual" | "none"
         self._detail_specimen: Specimen | None = None
@@ -394,6 +390,36 @@ class QueuePage(QWidget):
         )
         self.database_settings_button.clicked.connect(lambda: self.window.show_page("Database"))
 
+        # ---- Dockable panels -----------------------------------------------
+        ui_settings = settings_for(window)
+        has_saved_layout = ui_settings is not None and ui_settings.value("layouts/queue/state") is not None
+        self.dock_area = DockArea("queue", ui_settings, self)
+        self.samples_panel = self._build_samples_panel()
+        self.steps_panel = self._build_steps_panel()
+        self.review_panel = self._build_review_panel()
+        self.detail_panel = self._build_detail_panel()
+
+        self.dock_area.add_panel("samples", "1 Samples", self.samples_panel, area="top")
+        self.dock_area.add_panel("steps", "2 Steps", self.steps_panel, area="top")
+        self.dock_area.add_panel("review", "3 Review", self.review_panel, area="top")
+        self.dock_area.add_panel("details", "Sample details", self.detail_panel, area="top")
+        self.dock_area.split("samples", "review", "vertical")
+        self.dock_area.split("samples", "steps", "horizontal")
+        self.dock_area.split("steps", "details", "vertical")
+        self.dock_area.set_sizes(["samples", "steps"], [715, 445], "horizontal")
+        self.dock_area.set_sizes(["samples", "review"], [466, 254], "vertical")
+        self.dock_area.set_sizes(["steps", "details"], [262, 196], "vertical")
+        self._wide_state = self.dock_area.saveState(LAYOUT_VERSION)
+        self.dock_area.finish()
+
+        self._custom_layout = has_saved_layout
+        self.dock_area.tabifiedDockWidgetActivated.connect(lambda _dock: polish_dock_tabs(self.dock_area))
+        for dock in self.dock_area.panels.values():
+            dock.dockLocationChanged.connect(self._mark_custom_layout)
+            dock.topLevelChanged.connect(self._mark_custom_layout)
+            dock.toggleViewAction().triggered.connect(self._mark_custom_layout)
+
+        self.panels_button = panels_button(self.dock_area)
         for control in (
             self.db_source,
             self.user_label,
@@ -401,6 +427,7 @@ class QueuePage(QWidget):
             self.disconnect_button,
             self.connect_button,
             self.database_settings_button,
+            self.panels_button,
         ):
             self.header.add_action(control)
 
@@ -410,54 +437,7 @@ class QueuePage(QWidget):
         self.steps_chip = self.header.add_chip(chip("0 steps"))
         self.samples_chip = self.header.add_chip(chip("0 samples"))
         root.addWidget(self.header)
-
-        # ---- Top area: 1 Samples + 2 Steps ---------------------------------
-        self.samples_panel = self._build_samples_panel()
-        self.steps_panel = self._build_steps_panel()
-
-        self.setup_split = QSplitter(Qt.Orientation.Horizontal)
-        self.setup_split.setChildrenCollapsible(False)
-        self.setup_split.addWidget(self.samples_panel)
-        self.setup_split.addWidget(self.steps_panel)
-        self.setup_split.setStretchFactor(0, 3)
-        self.setup_split.setStretchFactor(1, 2)
-
-        # ---- Bottom area: 3 Review + Sample details ------------------------
-        self.review_panel = self._build_review_panel()
-        self.detail_panel = self._build_detail_panel()
-
-        self.review_split = QSplitter(Qt.Orientation.Horizontal)
-        self.review_split.setChildrenCollapsible(False)
-        self.review_split.addWidget(self.review_panel)
-        self.review_split.addWidget(self.detail_panel)
-        self.review_split.setStretchFactor(0, 3)
-        self.review_split.setStretchFactor(1, 1)
-
-        self.main_split = QSplitter(Qt.Orientation.Vertical)
-        self.main_split.setChildrenCollapsible(False)
-        self.main_split.setStretchFactor(0, 1)
-        self.main_split.setStretchFactor(1, 1)
-
-        self._narrow_stack = QWidget()
-        self._narrow_layout = QVBoxLayout(self._narrow_stack)
-        self._narrow_layout.setContentsMargins(0, 0, 0, 0)
-        self._narrow_layout.setSpacing(8)
-        self._narrow_stack.setVisible(False)
-
-        self._scroll_body = QWidget()
-        scroll_layout = QVBoxLayout(self._scroll_body)
-        scroll_layout.setContentsMargins(0, 0, 0, 0)
-        scroll_layout.setSpacing(0)
-        scroll_layout.addWidget(self.main_split, 1)
-        scroll_layout.addWidget(self._narrow_stack, 1)
-
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._scroll.setWidget(self._scroll_body)
-        root.addWidget(self._scroll, 1)
-        self._setup_visible = True
+        root.addWidget(self.dock_area, 1)
 
         # ---- Wiring --------------------------------------------------------
         self.mode.currentTextChanged.connect(self.update_fields)
@@ -473,7 +453,6 @@ class QueuePage(QWidget):
         self.session.specimens_changed.connect(self._on_specimens_changed)
 
         self.update_fields()
-        self._apply_responsive_layout(False)
         self._sync_users()
         self._sync_batches()
         self._fill_specimens()
@@ -493,14 +472,20 @@ class QueuePage(QWidget):
 
     # -------------------------------------------------------------- builders
 
-    def _build_samples_panel(self) -> WorkPanel:
-        panel = _step_panel(1, "Samples", margins=10)
+    def _build_samples_panel(self) -> DockPanelBody:
+        panel = DockPanelBody(margins=6, spacing=5)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
         self.sample_source = SegmentedControl(
             [("database", "From database"), ("manual", "Type an ID")],
             "database",
         )
         self.sample_source.on_change(self._show_sample_source)
-        panel.add_header_widget(self.sample_source)
+        self.selection_chip = chip("0 selected of 0 shown")
+        top_row.addWidget(self.sample_source)
+        top_row.addStretch(1)
+        top_row.addWidget(self.selection_chip)
+        panel.body.addLayout(top_row)
 
         self.sample_views = QStackedWidget()
 
@@ -520,17 +505,15 @@ class QueuePage(QWidget):
         self.batch.setMinimumWidth(125)
         self.batch.addItem("All batches", "")
         self.batch.currentIndexChanged.connect(self._fill_specimens)
-        self.selection_chip = chip("0 selected of 0 shown")
         filters.addWidget(self.specimen_filter, 1)
         filters.addWidget(self.batch)
-        filters.addWidget(self.selection_chip)
         db_layout.addLayout(filters)
 
         self.specimen_table = QTableWidget(0, len(self.SPECIMEN_COLUMNS))
         self.specimen_table.setHorizontalHeaderLabels(list(self.SPECIMEN_COLUMNS))
         configure_table(
             self.specimen_table,
-            row_height=28,
+            row_height=24,
             selection_mode=QAbstractItemView.SelectionMode.ExtendedSelection,
             stretch=False,
             empty_text="Not connected. Connect above to browse specimens, or switch to Type an ID.",
@@ -587,10 +570,8 @@ class QueuePage(QWidget):
         panel.body.addWidget(self.sample_views, 1)
         return panel
 
-    def _build_steps_panel(self) -> WorkPanel:
-        panel = _step_panel(2, "Steps", margins=10)
-        defaults_chip = chip("Applied to added samples")
-        panel.add_header_widget(defaults_chip)
+    def _build_steps_panel(self) -> DockPanelBody:
+        panel = DockPanelBody(margins=8, spacing=6)
 
         self.measurement = QComboBox()
         self.measurement.addItems([item.value for item in MeasurementType])
@@ -619,48 +600,45 @@ class QueuePage(QWidget):
             (_field_label("Treatment order"), self.order),
             (_field_label("Treatment value"), self.value),
         )
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(4)
+
         self._steps_grid = QGridLayout()
         self._steps_grid.setContentsMargins(0, 0, 0, 0)
         self._steps_grid.setHorizontalSpacing(10)
-        self._steps_grid.setVerticalSpacing(3)
-        panel.body.addLayout(self._steps_grid)
+        self._steps_grid.setVerticalSpacing(2)
+        for col in range(2):
+            self._steps_grid.setColumnStretch(col, 1)
+        for index, (label, widget) in enumerate(self._step_field_pairs):
+            block, col = divmod(index, 2)
+            label.setContentsMargins(0, 2 if block else 0, 0, 0)
+            self._steps_grid.addWidget(label, block * 2, col)
+            self._steps_grid.addWidget(widget, block * 2 + 1, col)
+        content_layout.addLayout(self._steps_grid)
 
         self.step_preview = QLabel("")
         self.step_preview.setObjectName("stepPreview")
         self.step_preview.setWordWrap(True)
-        panel.body.addWidget(self.step_preview)
-        panel.body.addStretch(1)
+        content_layout.addWidget(self.step_preview)
+        content_layout.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        panel.body.addWidget(scroll, 1)
         return panel
 
-    def _build_review_panel(self) -> WorkPanel:
-        panel = _step_panel(3, "Review", margins=10)
+    def _build_review_panel(self) -> DockPanelBody:
+        panel = DockPanelBody(margins=6, spacing=5)
         self._toolbar_buttons: dict[str, QPushButton] = {}
 
-        # Queue-wide actions in the Review header so the row toolbar stays roomy at 1080 px.
-        self.toggle_setup_button = button("Hide setup", "tertiary", tooltip="Collapse or expand the Samples and Steps panels")
-        self.toggle_setup_button.setObjectName("compactButton")
-        self.toggle_setup_button.clicked.connect(self._toggle_setup)
-        panel.add_header_widget(self.toggle_setup_button)
-
-        for key, label, callback, kind, tip in (
-            (
-                "Fill from database",
-                "Fill from database",
-                self.fill_queue_details,
-                "secondary",
-                "Copy orientation, mass, volume and length into queued steps whose sample ID matches the chosen user's specimens",
-            ),
-            ("Import queue", "Import", self.import_plan, "secondary", "Load a queue from a JSON file"),
-            ("Export queue", "Export", self.export_plan, "secondary", "Save the queue to a JSON file"),
-        ):
-            control = button(label, kind, tooltip=tip)
-            control.setObjectName("compactButton")
-            control.clicked.connect(callback)
-            self._toolbar_buttons[key] = control
-            panel.add_header_widget(control)
-
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(6)
+        toolbar.setSpacing(4)
         for key, label, callback, kind, tip in (
             (
                 "Apply step settings",
@@ -674,14 +652,30 @@ class QueuePage(QWidget):
             ("Move up", "Move up", lambda: self.move_selected(-1), "secondary", ""),
             ("Move down", "Move down", lambda: self.move_selected(1), "secondary", ""),
             ("Remove selected", "Remove", self.remove_selected, "secondary", "Remove the selected steps"),
+        ):
+            control = button(label, kind, tooltip=tip)
+            control.setObjectName("compactButton")
+            control.clicked.connect(callback)
+            self._toolbar_buttons[key] = control
+            toolbar.addWidget(control)
+
+        toolbar.addStretch(1)
+        for key, label, callback, kind, tip in (
+            (
+                "Fill from database",
+                "Fill from database",
+                self.fill_queue_details,
+                "secondary",
+                "Copy orientation, mass, volume and length into queued steps whose sample ID matches the chosen user's specimens",
+            ),
+            ("Import queue", "Import", self.import_plan, "secondary", "Load a queue from a JSON file"),
+            ("Export queue", "Export", self.export_plan, "secondary", "Save the queue to a JSON file"),
             ("Clear", "Clear queue", self.clear, "dangerOutline", "Remove every step (asks first)"),
         ):
             control = button(label, kind, tooltip=tip)
             control.setObjectName("compactButton")
             control.clicked.connect(callback)
             self._toolbar_buttons[key] = control
-            if key == "Clear":
-                toolbar.addStretch(1)
             toolbar.addWidget(control)
         panel.body.addLayout(toolbar)
 
@@ -689,7 +683,7 @@ class QueuePage(QWidget):
         self.table.setHorizontalHeaderLabels(list(self.QUEUE_COLUMNS))
         configure_table(
             self.table,
-            row_height=32,
+            row_height=24,
             selection_mode=QAbstractItemView.SelectionMode.ExtendedSelection,
             stretch=False,
             empty_text="No queue steps yet. Select specimens above and click Add to queue, or switch to Type an ID.",
@@ -698,17 +692,26 @@ class QueuePage(QWidget):
         for col in (0, 1, 2, 3):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.table.setMinimumHeight(96)
+        self.table.setMinimumHeight(88)
         self.table.doubleClicked.connect(self.edit_selected)
         self.table.itemSelectionChanged.connect(self._on_queue_selection_changed)
         panel.body.addWidget(self.table, 1)
         return panel
 
-    def _build_detail_panel(self) -> WorkPanel:
-        panel = WorkPanel("Sample details", margins=10)
+    def _build_detail_panel(self) -> DockPanelBody:
+        panel = DockPanelBody(margins=8, spacing=6)
         panel.setMinimumWidth(220)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
         self.detail_context_chip = chip("No selection")
-        panel.add_header_widget(self.detail_context_chip)
+        self.view_results_button = button("View results", "secondary")
+        self.view_results_button.setObjectName("compactButton")
+        self.view_results_button.clicked.connect(self.view_selected_results)
+        top_row.addWidget(self.detail_context_chip)
+        top_row.addStretch(1)
+        top_row.addWidget(self.view_results_button)
+        panel.body.addLayout(top_row)
 
         self.detail_empty = QLabel("Select a specimen or queue row to inspect its database record.")
         self.detail_empty.setObjectName("mutedNote")
@@ -718,33 +721,36 @@ class QueuePage(QWidget):
         self.detail_content = QWidget()
         content_layout = QVBoxLayout(self.detail_content)
         content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(6)
+        content_layout.setSpacing(5)
 
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(3)
         grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
         self.detail_fields: dict[str, QLabel] = {}
-        for row, (key, title) in enumerate((
-            ("id", "Specimen"),
-            ("owner", "Owner"),
-            ("batch", "Batch"),
-            ("description", "Description"),
-            ("length", "Length"),
-            ("mass", "Mass"),
-            ("volume", "Volume"),
-            ("orientation", "Az / Pl"),
-        )):
+
+        def _add_pair(row: int, col_pair: int, key: str, title: str, *, span_full: bool = False) -> None:
             k_label = QLabel(title)
             k_label.setObjectName("detailKey")
             v_label = QLabel("—")
             v_label.setObjectName("detailValue")
             v_label.setWordWrap(key == "description")
             v_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            grid.addWidget(k_label, row, 0, Qt.AlignmentFlag.AlignTop)
-            grid.addWidget(v_label, row, 1, Qt.AlignmentFlag.AlignTop)
+            c0 = col_pair * 2
+            grid.addWidget(k_label, row, c0, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(v_label, row, c0 + 1, 1, 3 if span_full else 1, Qt.AlignmentFlag.AlignTop)
             self.detail_fields[key] = v_label
+
+        _add_pair(0, 0, "id", "Specimen")
+        _add_pair(0, 1, "owner", "Owner")
+        _add_pair(1, 0, "batch", "Batch")
+        _add_pair(1, 1, "length", "Length")
+        _add_pair(2, 0, "mass", "Mass")
+        _add_pair(2, 1, "volume", "Volume")
+        _add_pair(3, 0, "orientation", "Az / Pl", span_full=True)
+        _add_pair(4, 0, "description", "Description", span_full=True)
         content_layout.addLayout(grid)
 
         self.detail_issues_box = QWidget()
@@ -754,23 +760,38 @@ class QueuePage(QWidget):
         content_layout.addWidget(self.detail_issues_box)
         content_layout.addStretch(1)
 
-        panel.body.addWidget(self.detail_content, 1)
+        self._detail_scroll = QScrollArea()
+        self._detail_scroll.setWidgetResizable(True)
+        self._detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._detail_scroll.setWidget(self.detail_content)
+        panel.body.addWidget(self._detail_scroll, 1)
         self.detail_content.setVisible(False)
+        self._detail_scroll.setVisible(False)
         return panel
 
     # -------------------------------------------------------- responsiveness
 
+    def _mark_custom_layout(self, *_args) -> None:
+        self._custom_layout = True
+        polish_dock_tabs(self.dock_area)
+
+    def _is_compact_viewport(self) -> bool:
+        win = self.window
+        if win is not None and win.width() > 0 and win.height() > 0:
+            return win.width() < self.COMPACT_WINDOW_WIDTH or win.height() < self.COMPACT_WINDOW_HEIGHT
+        return self.width() < 980 or self.height() < 680
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        narrow = self.width() < self.NARROW_BREAKPOINT
-        if narrow != self._narrow:
-            self._apply_responsive_layout(narrow)
+        self._apply_default_arrangement(self._is_compact_viewport())
+        polish_dock_tabs(self.dock_area)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        narrow = event.size().width() < self.NARROW_BREAKPOINT
-        if narrow != self._narrow:
-            self._apply_responsive_layout(narrow)
+        if self.isVisible():
+            self._apply_default_arrangement(self._is_compact_viewport())
+            polish_dock_tabs(self.dock_area)
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -778,71 +799,28 @@ class QueuePage(QWidget):
             self._fill_specimens(preserve_selection=True)
             self._refresh_queue_table()
 
-    def _toggle_setup(self) -> None:
-        self._setup_visible = not self._setup_visible
-        self.toggle_setup_button.setText("Hide setup" if self._setup_visible else "Show setup")
-        self._apply_setup_visibility()
-
-    def _apply_setup_visibility(self) -> None:
-        show = self._setup_visible
-        if self._narrow:
-            self.samples_panel.setVisible(show)
-            self.steps_panel.setVisible(show)
-        else:
-            self.setup_split.setVisible(show)
-            self.samples_panel.setVisible(True)
-            self.steps_panel.setVisible(True)
-
-    def _apply_responsive_layout(self, narrow: bool) -> None:
-        self._narrow = narrow
-        # Clear and re-place step settings fields in 3x2 (narrow) or 2x3 (wide).
-        while self._steps_grid.count():
-            self._steps_grid.takeAt(0)
-        columns = 3 if narrow else 2
-        for col in range(3):
-            self._steps_grid.setColumnStretch(col, 1 if col < columns else 0)
-        for index, (label, widget) in enumerate(self._step_field_pairs):
-            block, col = divmod(index, columns)
-            label.setContentsMargins(0, 4 if block else 0, 0, 0)
-            self._steps_grid.addWidget(label, block * 2, col)
-            self._steps_grid.addWidget(widget, block * 2 + 1, col)
-
-        if narrow:
-            self.main_split.setVisible(False)
-            self._narrow_stack.setVisible(True)
-            self.samples_panel.setMinimumHeight(230)
-            self.samples_panel.setMaximumHeight(245)
-            self.steps_panel.setMinimumHeight(192)
-            self.review_panel.setMinimumHeight(230)
-            self.review_split.setMinimumHeight(230)
-            self.detail_panel.setMinimumWidth(225)
-            self._narrow_layout.addWidget(self.samples_panel)
-            self._narrow_layout.addWidget(self.steps_panel)
-            self._narrow_layout.addWidget(self.review_split, 1)
-            self.review_split.setSizes([520, 235])
-        else:
-            self._narrow_stack.setVisible(False)
-            self.main_split.setVisible(True)
-            self.samples_panel.setMaximumHeight(16777215)
-            self.samples_panel.setMinimumHeight(200)
-            self.steps_panel.setMinimumHeight(200)
-            self.review_panel.setMinimumHeight(200)
-            self.review_split.setMinimumHeight(200)
-            self.detail_panel.setMinimumWidth(250)
-            self.setup_split.setOrientation(Qt.Orientation.Horizontal)
-            self.setup_split.addWidget(self.samples_panel)
-            self.setup_split.addWidget(self.steps_panel)
-            self.setup_split.setStretchFactor(0, 3)
-            self.setup_split.setStretchFactor(1, 2)
-            self.main_split.addWidget(self.setup_split)
-            self.main_split.addWidget(self.review_split)
-            self.main_split.setStretchFactor(0, 1)
-            self.main_split.setStretchFactor(1, 1)
-            self.setup_split.setSizes([720, 420])
-            self.main_split.setSizes([340, 390])
-            self.review_split.setSizes([830, 310])
-        self._apply_setup_visibility()
-        self._scroll_body.updateGeometry()
+    def _apply_default_arrangement(self, compact: bool) -> None:
+        if self._custom_layout or compact == self._compact_docks:
+            return
+        self._compact_docks = compact
+        docks = list(self.dock_area.panels.values())
+        for dock in docks:
+            dock.blockSignals(True)
+        try:
+            if compact:
+                self.dock_area.tabify("steps", "details")
+                self.dock_area.panels["steps"].raise_()
+                self.dock_area.set_sizes(["samples", "steps"], [465, 340], "horizontal")
+                self.dock_area.set_sizes(["samples", "review"], [310, 208], "vertical")
+            else:
+                self.dock_area.restoreState(self._wide_state, LAYOUT_VERSION)
+                self.dock_area.set_sizes(["samples", "steps"], [715, 445], "horizontal")
+                self.dock_area.set_sizes(["samples", "review"], [466, 254], "vertical")
+                self.dock_area.set_sizes(["steps", "details"], [262, 196], "vertical")
+        finally:
+            for dock in docks:
+                dock.blockSignals(False)
+        polish_dock_tabs(self.dock_area)
 
     # ------------------------------------------------------- database strip
 
@@ -890,7 +868,7 @@ class QueuePage(QWidget):
         self._last_action_status = None
         if connected:
             self.sample_source.set_value("database")
-            self.sample_views.setCurrentIndex(0)
+            self._show_sample_source("database")
         self._sync_users()
         self._sync_batches()
         self._fill_specimens()
@@ -975,8 +953,10 @@ class QueuePage(QWidget):
     # ------------------------------------------------------- sample picking
 
     def _show_sample_source(self, key: str) -> None:
-        self.sample_views.setCurrentIndex(0 if key == "database" else 1)
-        if key == "manual":
+        is_db = key == "database"
+        self.sample_views.setCurrentIndex(0 if is_db else 1)
+        self.selection_chip.setVisible(is_db)
+        if not is_db:
             self._update_manual_match()
 
     def _update_specimen_empty_state(self) -> None:
@@ -1431,6 +1411,37 @@ class QueuePage(QWidget):
             badge.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
             self.detail_issues_layout.addWidget(badge)
 
+    def _detail_sample_id(self) -> str:
+        if self._detail_mode in ("specimen", "manual") and self._detail_specimen is not None:
+            return self._detail_specimen.specimen_id.strip()
+        if self._detail_mode == "queue" and self._detail_sample is not None:
+            return self._detail_sample.sample_id.strip()
+        return ""
+
+    def _plots_page(self):
+        pages = getattr(self.window, "pages", None)
+        return pages.get("Plots") if isinstance(pages, dict) else None
+
+    def _update_view_results_button(self) -> None:
+        plots_page = self._plots_page()
+        can_view = plots_page is not None and hasattr(plots_page, "show_sample")
+        sample_id = self._detail_sample_id()
+        if not can_view:
+            self.view_results_button.setEnabled(False)
+            self.view_results_button.setToolTip("Results view not available")
+        elif not sample_id:
+            self.view_results_button.setEnabled(False)
+            self.view_results_button.setToolTip("Select a specimen or queue row to view its results")
+        else:
+            self.view_results_button.setEnabled(True)
+            self.view_results_button.setToolTip(f"Open Results page for {sample_id}")
+
+    def view_selected_results(self) -> None:
+        sample_id = self._detail_sample_id()
+        plots_page = self._plots_page()
+        if sample_id and plots_page is not None and hasattr(plots_page, "show_sample"):
+            plots_page.show_sample(sample_id)
+
     def _update_detail_pane(self) -> None:
         if self._detail_mode in ("specimen", "manual") and self._detail_specimen is not None:
             spec = self._detail_specimen
@@ -1455,6 +1466,8 @@ class QueuePage(QWidget):
             self._set_detail_issues(specimen_issues(spec))
             self.detail_empty.setVisible(False)
             self.detail_content.setVisible(True)
+            self._detail_scroll.setVisible(True)
+            self._update_view_results_button()
             return
 
         if self._detail_mode == "queue" and self._detail_sample is not None:
@@ -1481,11 +1494,15 @@ class QueuePage(QWidget):
             self._set_detail_issues(sample_issues(sample, self._detail_specimen))
             self.detail_empty.setVisible(False)
             self.detail_content.setVisible(True)
+            self._detail_scroll.setVisible(True)
+            self._update_view_results_button()
             return
 
         set_chip(self.detail_context_chip, "No selection", "neutral")
         self.detail_empty.setVisible(True)
         self.detail_content.setVisible(False)
+        self._detail_scroll.setVisible(False)
+        self._update_view_results_button()
 
     # -------------------------------------------------------------- refresh
 
@@ -1570,6 +1587,7 @@ class QueuePage(QWidget):
         self._sync_database_controls()
         self._update_specimen_actions()
         self._update_toolbar_state()
+        self._update_view_results_button()
 
 
 class RunPage(QWidget):

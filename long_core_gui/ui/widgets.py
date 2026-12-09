@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -137,6 +138,34 @@ class WorkPanel(QFrame):
     def add_header_widget(self, widget: QWidget) -> QWidget:
         self.header.addWidget(widget)
         return widget
+
+
+class DockPanelBody(QFrame):
+    """Rounded glass body placed inside a ``QDockWidget`` (title comes from the dock)."""
+
+    def __init__(self, parent: QWidget | None = None, *, margins: int = 10, spacing: int = 6) -> None:
+        super().__init__(parent)
+        self.setObjectName("dockBody")
+        self.body = QVBoxLayout(self)
+        self.body.setContentsMargins(margins, margins, margins, margins)
+        self.body.setSpacing(spacing)
+
+
+def panels_button(dock_area, *, tooltip: str = "Show, hide, or reset panels") -> QPushButton:
+    """Header button that opens a ``DockArea``'s Panels menu."""
+    control = button("Panels", "tertiary", tooltip=tooltip)
+    control.setObjectName("panelsButton")
+    control.setMenu(dock_area.panels_menu(control))
+    return control
+
+
+def polish_dock_tabs(dock_area) -> None:
+    """Prevent Qt's dock tab bars from eliding labels or drawing a baseline."""
+    for bar in dock_area.findChildren(QTabBar):
+        bar.setDrawBase(False)
+        bar.setElideMode(Qt.TextElideMode.ElideNone)
+        bar.setExpanding(False)
+        bar.setUsesScrollButtons(False)
 
 
 def chip(text: str = "", tone: str = "neutral") -> QLabel:

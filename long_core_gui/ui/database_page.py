@@ -15,22 +15,25 @@ from typing import TYPE_CHECKING, Any
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox,
-    QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..infrastructure.config import IrmDatabaseSettings
 from ..infrastructure.irm_database import PASSWORD_ENV, REM_PROP_COLUMNS, IrmDatabase, Specimen
 from ..services.irm_database import DatabaseLog, RemPropRow, rem_prop_rows
 from .database_session import LIVE, SIMULATED
+from .dock_layout import LAYOUT_VERSION, DockArea, settings_for
 from .widgets import (
+    DockPanelBody,
     PageHeader,
     SegmentedControl,
-    WorkPanel,
     button,
     chip,
     configure_table,
     mono_table_item,
     notice,
+    panels_button,
+    polish_dock_tabs,
     set_chip,
     set_dynamic_property,
 )
@@ -111,6 +114,7 @@ class DatabasePage(QWidget):
         "Status", "Specimen", "Owner", "Date", "Time", "Type", "Treatment",
         "Moment", "Dec", "Inc", "J", "N", "Position (mm)",
     )
+    COMPACT_WINDOW_WIDTH = 1240
 
     def __init__(self, window: "MainWindow") -> None:
         super().__init__()
@@ -120,10 +124,31 @@ class DatabasePage(QWidget):
         self.runs: list[dict[str, Any]] = []
         self.log = DatabaseLog(window.repository.directory)
         self._local_status: tuple[str, str] | None = None
+        self._compact_docks: bool | None = None
+        self._custom_layout = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(10)
+
+        ui_settings = settings_for(window)
+        has_saved_layout = ui_settings is not None and ui_settings.value("layouts/database/state") is not None
+        self.dock_area = DockArea("database", ui_settings, self)
+        self.results_panel = self._results_view()
+        self.history_panel = self._history_view()
+        self.dock_area.add_panel("results", "Log results", self.results_panel, area="left")
+        self.dock_area.add_panel("history", "History", self.history_panel, area="left")
+        self.dock_area.split("results", "history", "horizontal")
+        self.dock_area.set_sizes(["results", "history"], [810, 350], "horizontal")
+        self._wide_state = self.dock_area.saveState(LAYOUT_VERSION)
+        self.dock_area.finish()
+
+        self._custom_layout = has_saved_layout
+        self.dock_area.tabifiedDockWidgetActivated.connect(lambda _dock: polish_dock_tabs(self.dock_area))
+        for dock in self.dock_area.panels.values():
+            dock.dockLocationChanged.connect(self._mark_custom_layout)
+            dock.topLevelChanged.connect(self._mark_custom_layout)
+            dock.toggleViewAction().triggered.connect(self._mark_custom_layout)
 
         self.header = PageHeader(
             "IRM database",
@@ -134,11 +159,18 @@ class DatabasePage(QWidget):
         self.source.on_change(self.session.set_source)
         self.settings_button = button("Connection settings...", "tertiary")
         self.settings_button.clicked.connect(self.edit_settings)
+        self.panels_button = panels_button(self.dock_area)
         self.connect_button = button("Connect", "primary")
         self.connect_button.clicked.connect(self.connect_database)
         self.disconnect_button = button("Disconnect")
         self.disconnect_button.clicked.connect(self.disconnect_database)
-        for control in (self.settings_button, self.source, self.disconnect_button, self.connect_button):
+        for control in (
+            self.settings_button,
+            self.panels_button,
+            self.source,
+            self.disconnect_button,
+            self.connect_button,
+        ):
             self.header.add_action(control)
         self.connection_chip = self.header.add_chip(chip("Not connected"))
         self.user_chip = self.header.add_chip(chip("No user chosen"))
@@ -156,17 +188,7 @@ class DatabasePage(QWidget):
         status_row.addWidget(self.open_queue_button)
         outer.addLayout(status_row)
 
-        self.view = SegmentedControl([("results", "Log results"), ("history", "History")], "results")
-        self.view.on_change(self._show_view)
-        view_row = QHBoxLayout()
-        view_row.addWidget(self.view)
-        view_row.addStretch()
-        outer.addLayout(view_row)
-
-        self.views = QStackedWidget()
-        self.views.addWidget(self._results_view())
-        self.views.addWidget(self._history_view())
-        outer.addWidget(self.views, 1)
+        outer.addWidget(self.dock_area, 1)
 
         self.session.changed.connect(self._on_session_changed)
         self.session.connection_changed.connect(self._on_connection_changed)
@@ -175,18 +197,17 @@ class DatabasePage(QWidget):
     # ------------------------------------------------------------------ views
 
     def _results_view(self) -> QWidget:
-        panel = WorkPanel("Results for the IRM database")
+        panel = DockPanelBody(margins=10, spacing=8)
         top = QHBoxLayout()
         self.run_choice = QComboBox()
-        self.run_choice.setMinimumWidth(320)
+        self.run_choice.setMinimumWidth(260)
         self.run_choice.currentIndexChanged.connect(self._build_rows)
         self.rows_chip = chip("0 rows")
         self.target_chip = chip()
         top.addWidget(QLabel("Run"))
-        top.addWidget(self.run_choice)
+        top.addWidget(self.run_choice, 1)
         top.addWidget(self.rows_chip)
         top.addWidget(self.target_chip)
-        top.addStretch()
         panel.body.addLayout(top)
         self.block_notice = notice("", "warning")
         panel.body.addWidget(self.block_notice)
@@ -217,7 +238,7 @@ class DatabasePage(QWidget):
         return panel
 
     def _history_view(self) -> QWidget:
-        panel = WorkPanel("Writes from this workspace")
+        panel = DockPanelBody(margins=10, spacing=8)
         self.history_table = QTableWidget(0, 5)
         self.history_table.setHorizontalHeaderLabels(["Time", "Run", "Rows", "Target", "Result"])
         configure_table(self.history_table, row_height=30, empty_text="Nothing has been written yet.")
@@ -227,10 +248,52 @@ class DatabasePage(QWidget):
         panel.body.addWidget(self.history_table, 1)
         return panel
 
+    def _mark_custom_layout(self, *_args) -> None:
+        self._custom_layout = True
+        polish_dock_tabs(self.dock_area)
+
+    def _is_compact_viewport(self) -> bool:
+        win = self.window
+        if win is not None and win.width() > 0:
+            return win.width() < self.COMPACT_WINDOW_WIDTH
+        return self.width() < 980
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._apply_default_arrangement(self._is_compact_viewport())
+        polish_dock_tabs(self.dock_area)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.isVisible():
+            self._apply_default_arrangement(self._is_compact_viewport())
+            polish_dock_tabs(self.dock_area)
+
+    def _apply_default_arrangement(self, compact: bool) -> None:
+        if self._custom_layout or compact == self._compact_docks:
+            return
+        self._compact_docks = compact
+        docks = list(self.dock_area.panels.values())
+        for dock in docks:
+            dock.blockSignals(True)
+        try:
+            if compact:
+                self.dock_area.tabify("results", "history")
+                self.dock_area.panels["results"].raise_()
+            else:
+                self.dock_area.restoreState(self._wide_state, LAYOUT_VERSION)
+                self.dock_area.set_sizes(["results", "history"], [810, 350], "horizontal")
+        finally:
+            for dock in docks:
+                dock.blockSignals(False)
+        polish_dock_tabs(self.dock_area)
+
     def _show_view(self, key: str) -> None:
-        index = {"results": 0, "history": 1}.get(key, 0)
-        self.views.setCurrentIndex(index)
-        if index == 0:
+        panel_key = key if key in self.dock_area.panels else "results"
+        dock = self.dock_area.panels[panel_key]
+        dock.show()
+        dock.raise_()
+        if panel_key == "results":
             self._load_runs()
         else:
             self._fill_history()
@@ -275,8 +338,7 @@ class DatabasePage(QWidget):
 
     def _on_connection_changed(self, _connected: bool) -> None:
         self._local_status = None
-        if self.views.currentIndex() == 0:
-            self._build_rows()
+        self._build_rows()
 
     def refresh(self) -> None:
         connected = self.session.connected
@@ -316,10 +378,8 @@ class DatabasePage(QWidget):
         self.ask_after_run.blockSignals(False)
 
         self._update_write_actions()
-        if self.views.currentIndex() == 0:
-            self._load_runs()
-        else:
-            self._fill_history()
+        self._load_runs()
+        self._fill_history()
 
     # ------------------------------------------------------------ connection
 
@@ -530,8 +590,7 @@ class DatabasePage(QWidget):
         if self.write_block_reason():
             return
         self.window.show_page("Database")
-        self.view.set_value("results")
-        self.views.setCurrentIndex(0)
+        self._show_view("results")
         self.write_rows()
 
     # --------------------------------------------------------------- history

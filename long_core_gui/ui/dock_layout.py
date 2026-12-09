@@ -39,7 +39,7 @@ class DockArea(QMainWindow):
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(400)
-        self._save_timer.timeout.connect(self.save_layout)
+        self._save_timer.timeout.connect(self._save_if_shown)
         self.setDockOptions(
             QMainWindow.DockOption.AllowNestedDocks
             | QMainWindow.DockOption.AllowTabbedDocks
@@ -139,8 +139,13 @@ class DockArea(QMainWindow):
                 dock.show()
 
     def _layout_changed(self, *_args) -> None:
-        if self._default_state is not None and self._settings is not None:
+        # Switching to another page hides every panel; that is not a layout change.
+        if self._default_state is not None and self._settings is not None and self.isVisible():
             self._save_timer.start()
+
+    def _save_if_shown(self) -> None:
+        if self.isVisible():
+            self.save_layout()
 
     # ------------------------------------------------------------------ menu
 
