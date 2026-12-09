@@ -29,7 +29,7 @@ from long_core_gui.infrastructure.serial_transport import hardware_access_enable
 from long_core_gui.services.storage import WorkspaceRepository
 from long_core_gui.services.updates import InstrumentUpdater, long_core_busy_reason, update_config
 from long_core_gui.ui.main_window import MainWindow
-from long_core_gui.ui.theme import APP_STYLE
+from long_core_gui.ui.theme import APP_STYLE, theme_settings
 
 
 def _application_home() -> Path:
@@ -94,7 +94,9 @@ def create_application(argv: list[str] | None = None) -> tuple[QApplication, Mai
         backup_count=config.log_backup_count,
     )
     repository = WorkspaceRepository(home / config.data_directory)
-    window = MainWindow(config=config, repository=repository, logger=logger)
+    # The real app passes its settings store explicitly; windows built without one
+    # (tests) never save layouts or database choices.
+    window = MainWindow(config=config, repository=repository, logger=logger, settings=theme_settings())
     window.attach_updater(InstrumentUpdater(
         update_config(), __version__, window, busy_reason=lambda: long_core_busy_reason(window)
     ))
