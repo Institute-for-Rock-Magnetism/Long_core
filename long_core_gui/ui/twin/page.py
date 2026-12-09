@@ -1,4 +1,8 @@
-"""Display-only Instrument Twin page for the 2G long-core magnetometer."""
+"""Instrument Twin page for the 2G long-core magnetometer.
+
+It draws only. Clicking home, a cup or a station picks a move target, which
+the Home page's Move button (and nothing here) acts on.
+"""
 
 from __future__ import annotations
 
@@ -26,7 +30,8 @@ from ...domain.twin import (
     TrackReadout,
     track_readout,
 )
-from ..widgets import PageHeader
+from ..tray import TrayTargetChoice
+from ..widgets import PageHeader, button
 from .formatting import (
     NOT_READ,
     SHOWN_COILS,
@@ -194,7 +199,22 @@ class InstrumentTwinPage(QWidget):
         schematic_layout = QVBoxLayout(schematic_card)
         schematic_layout.setContentsMargins(8, 6, 8, 6)
         self.schematic = TrackSchematic(self._store, now_provider=self._now_provider)
+        self.schematic.set_interactive(True)
+        self.schematic.target_selected.connect(self._on_target_selected)
         schematic_layout.addWidget(self.schematic)
+        target_row = QHBoxLayout()
+        target_row.setContentsMargins(6, 0, 6, 0)
+        target_row.setSpacing(8)
+        self.target_note = QLabel("Click home, a cup or a station to pick a move target.")
+        self.target_note.setObjectName("twinSecondary")
+        self.target_note.setWordWrap(True)
+        self.move_on_home = button("Move from Home...", "secondary", tooltip="Open the Home page with this target selected")
+        self.move_on_home.setObjectName("compactButton")
+        self.move_on_home.clicked.connect(self._open_home_with_target)
+        self.move_on_home.setEnabled(False)
+        target_row.addWidget(self.target_note, 1)
+        target_row.addWidget(self.move_on_home)
+        schematic_layout.addLayout(target_row)
         root.addWidget(schematic_card, 1)
 
         # 3. Four readout cards (physical units first)
@@ -254,7 +274,47 @@ class InstrumentTwinPage(QWidget):
 
     def refresh(self) -> None:
         self._sync_from_store()
+        self._sync_selected_target()
         self.schematic.update()
+
+    # ---------- Target selection (select only; the Home page moves) ----------
+
+    def _home_page(self):
+        pages = getattr(self.window, "pages", None)
+        return pages.get("Overview") if isinstance(pages, dict) else None
+
+    def _sync_selected_target(self) -> None:
+        home = self._home_page()
+        target = getattr(home, "selected_target", None)
+        if target is not None and target != self.schematic.selected_target:
+            self.schematic.set_selected_target(target)
+        self._show_target(self.schematic.selected_target)
+        steps = getattr(self.window, "queue_steps", None) or []
+        self.schematic.set_planned_contents({
+            step.holder: step.sample.sample_id for step in steps if getattr(step, "holder", None) is not None
+        })
+
+    def _on_target_selected(self, target: TrayTargetChoice) -> None:
+        home = self._home_page()
+        select = getattr(home, "select_target", None)
+        if callable(select):
+            select(target)
+        self._show_target(target)
+
+    def _show_target(self, target: TrayTargetChoice | None) -> None:
+        if target is None:
+            _set_text(self.target_note, "Click home, a cup or a station to pick a move target.")
+            self.move_on_home.setEnabled(False)
+            return
+        _set_text(self.target_note, f"Selected: {target.label()}. {target.describe()} Nothing moves until you press Move on the Home page.")
+        self.move_on_home.setEnabled(self._home_page() is not None)
+
+    def _open_home_with_target(self) -> None:
+        target = self.schematic.selected_target
+        home = self._home_page()
+        if target is not None and home is not None:
+            home.select_target(target)
+            self.window.show_page("Overview")
 
     # ---------- Card builders ----------
 

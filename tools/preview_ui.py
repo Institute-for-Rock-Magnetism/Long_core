@@ -82,7 +82,6 @@ def main():
 
         queue = window.pages["Queue"]
         queue.mode.setCurrentText(MeasurementMode.DISCRETE.value)
-        queue.positions.setText("0, 10, 20, 30, 40, 50")
         queue.value.setValue(20.0)
         queue.order.setCurrentText(TreatmentOrder.AFTER_MEASUREMENT.value)
 
@@ -116,12 +115,16 @@ def main():
         if queue.table.rowCount() > 0:
             queue.table.selectRow(0)
 
+        # Home: pick cup 3 on the twin (selection only; nothing moves).
+        from long_core_gui.ui.tray import TrayTargetChoice
+        window.pages["Overview"].select_target(TrayTargetChoice.cup(3))
+
         for size in ((1440, 900), (1080, 700)):
             window.resize(*size)
             for name in window.pages:
                 window.show_page(name)
                 app.processEvents()
-                target = args.output / f"{name.lower().replace(' ', '-')}-{size[0]}.png"
+                target = args.output / f"{name.lower().replace(' ', '-')}-{size[0]}-{args.theme}.png"
                 if not window.grab().save(str(target)):
                     raise RuntimeError(f"could not save {target}")
         updater.shutdown()

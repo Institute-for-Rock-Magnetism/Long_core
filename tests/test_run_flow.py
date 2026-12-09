@@ -45,7 +45,6 @@ class RunFlowTests(unittest.TestCase):
         queue = self.window.pages["Queue"]
         queue.sample_id.setText("CORE-01")
         queue.mode.setCurrentText(MeasurementMode.DISCRETE.value)
-        queue.positions.setText("0, 10")
         queue.add_step()
         self.window.show_page("Queue")
         self.assertTrue(queue.start_run_button.isEnabled())
