@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
 from .theme import active_palette
@@ -27,11 +27,13 @@ class MeasurementPlots(QWidget):
         margin, gap = 10.0, 10.0
         row_height = max(48.0, (self.height() - margin * 2 - gap * 3) / 4.0)
         plots = [
-            ("RAW MOMENT (a.u.)", ("x", "y", "z"), (pal.plot_trace_x, pal.plot_trace_y, pal.plot_trace_z), "a.u."),
-            ("INTENSITY (a.u.)", ("intensity",), (pal.plot_trace_intensity,), "a.u."),
-            ("INCLINATION (°)", ("inclination",), (pal.plot_trace_x,), "°"),
-            ("DECLINATION (°)", ("declination",), (pal.plot_trace_y,), "°"),
+            ("Raw moment (a.u.)", ("x", "y", "z"), (pal.plot_trace_x, pal.plot_trace_y, pal.plot_trace_z), "a.u."),
+            ("Intensity (a.u.)", ("intensity",), (pal.plot_trace_intensity,), "a.u."),
+            ("Inclination (°)", ("inclination",), (pal.plot_trace_x,), "°"),
+            ("Declination (°)", ("declination",), (pal.plot_trace_y,), "°"),
         ]
+        title_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+        title_metrics = QFontMetricsF(title_font)
         card_bg = QColor(*pal.plot_card_bg)
         card_border = QColor(pal.plot_card_border)
         grid_color = QColor(pal.plot_grid)
@@ -45,7 +47,7 @@ class MeasurementPlots(QWidget):
             painter.setPen(QPen(card_border, 1))
             painter.setBrush(card_bg)
             painter.drawRoundedRect(area, 13, 13)
-            painter.setFont(QFont("Segoe UI", 8.5, QFont.Weight.DemiBold))
+            painter.setFont(title_font)
             painter.setPen(title_color)
             painter.drawText(area.adjusted(14, 8, -14, 0), Qt.AlignmentFlag.AlignTop, title)
             graph = area.adjusted(14, 28, -14, -10)
@@ -54,12 +56,14 @@ class MeasurementPlots(QWidget):
                 painter.setPen(QPen(grid_color, 1, Qt.PenStyle.DotLine))
                 painter.drawLine(graph.left(), y, graph.right(), y)
             if not self.records:
+                if row:
+                    continue  # one empty-state message is enough
                 painter.setFont(QFont("Segoe UI", 9.5))
                 painter.setPen(empty_color)
                 painter.drawText(
                     graph,
                     Qt.AlignmentFlag.AlignCenter,
-                    "No sample readings yet — run a simulation to plot measurements",
+                    "No sample readings yet. Run a simulation to plot measurements.",
                 )
                 continue
 
@@ -86,7 +90,7 @@ class MeasurementPlots(QWidget):
                 range_text,
             )
 
-            legend_x = area.left() + 146
+            legend_x = area.left() + 14 + title_metrics.horizontalAdvance(title) + 18
             for key, color in zip(keys if len(keys) > 1 else (), colors):
                 painter.setBrush(QColor(color))
                 painter.setPen(Qt.PenStyle.NoPen)

@@ -133,6 +133,47 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertEqual(len(list((self.repo.directory/"probes").glob("*.json"))), 1)
         self.assertEqual(transport.writes, (b"\rZSSA\r",))
 
+    def test_commissioning_layout_hides_engineering_until_needed(self):
+        from long_core_gui.infrastructure.simulated_smc25 import SimulatedSmc25
+
+        page = self.window.pages["Commissioning"]
+        self.window.show_page("Commissioning")
+        APP.processEvents()
+        self.assertEqual(page.header.title.text(), "Commissioning")
+        self.assertEqual(page.probe_button.property("kind"), "primary")
+        actions = [page.header.actions.itemAt(i).widget() for i in range(page.header.actions.count())]
+        self.assertEqual(actions, [page.detect_button, page.save_button, page.probe_button])
+        self.assertEqual(
+            [w for w in page.findChildren(type(page.probe_button)) if w.property("kind") == "primary"],
+            [page.probe_button],
+        )
+        headers = [page.table.horizontalHeaderItem(i).text() for i in range(page.table.columnCount())]
+        self.assertEqual(headers, ["Instrument", "Port", "Baud rate", "Read-only probe", "Last result"])
+        self.assertEqual(page.table.item(0, 4).text(), "Not probed")
+        # Rows show plain names but still resolve to the subsystem enum.
+        squid_row = list(Subsystem).index(Subsystem.SQUID)
+        page.table.selectRow(squid_row)
+        self.assertEqual(page._selected_subsystem(), Subsystem.SQUID)
+        self.assertEqual(page._profile_for(Subsystem.MS).port, None)
+        # Raw commands and the duplicate track panel start collapsed.
+        self.assertFalse(page.raw_section.expanded)
+        self.assertFalse(page.track_section.expanded)
+        self.assertTrue(page.custom_input.isHidden() or not page.custom_input.isVisible())
+        self.assertIn("allowlist", page.raw_section.body_widget.findChildren(type(page.gate_label))[0].text())
+        self.assertIn("Motor page", page.track_section.summary.text())
+        # Opening the track forces the panel open so Stop and Abort stay reachable.
+        with patch("long_core_gui.ui.commissioning.hardware_access_enabled", return_value=False):
+            page._refresh_track_status()
+            self.assertTrue(page.track_busy)
+            self.assertTrue(page.track_section.expanded)
+            self.assertFalse(page.track_section.toggle.isEnabled())
+            pump_until(lambda: not page.track_busy)
+        self.assertIsInstance(page._track.transport, SimulatedSmc25)
+        self.assertTrue(page.track_section.expanded)
+        self.assertTrue(page.track_stop.isVisible() and page.track_stop.isEnabled())
+        self.assertTrue(page.close_track())
+        self.assertTrue(page.track_section.toggle.isEnabled())
+
     def test_header_update_button_opens_popover(self):
         from PySide6.QtCore import QSettings
         from PySide6.QtGui import QPalette
@@ -271,8 +312,8 @@ class DesktopWorkflowTests(unittest.TestCase):
             APP.processEvents()
 
     def test_sidebar_safety_card_and_mode_badge_distinguish_hardware_and_simulation(self):
-        self.assertEqual(self.window.mode_badge.text(), "SIMULATION ONLY")
-        self.assertIn("SIMULATION ONLY", self.window.safety_title.text())
+        self.assertEqual(self.window.mode_badge.text(), "Simulation only")
+        self.assertIn("Simulation only", self.window.safety_title.text())
         self.assertIn("closed", self.window.safety_copy.text().lower())
 
         hw_settings = QSettings(str(Path(self.temp.name) / "ui-hw.ini"), QSettings.Format.IniFormat)
@@ -283,9 +324,9 @@ class DesktopWorkflowTests(unittest.TestCase):
             settings=hw_settings,
         )
         try:
-            self.assertEqual(hw_window.mode_badge.text(), "HARDWARE PROBES ENABLED")
+            self.assertEqual(hw_window.mode_badge.text(), "Hardware probes enabled")
             self.assertEqual(hw_window.mode_badge.objectName(), "modeBadgeLive")
-            self.assertIn("PROBES ENABLED", hw_window.safety_title.text())
+            self.assertIn("probes enabled", hw_window.safety_title.text())
             self.assertIn("simulated", hw_window.safety_copy.text().lower())
         finally:
             hw_window.close()
@@ -295,12 +336,12 @@ class DesktopWorkflowTests(unittest.TestCase):
     def test_pages_consistency_units_pills_and_viewport_sizes(self):
         queue = self.window.pages["Queue"]
         self.assertEqual(queue.add_button.property("kind"), "primary")
-        self.assertEqual(queue._toolbar_buttons["Clear"].property("kind"), "danger")
+        self.assertEqual(queue._toolbar_buttons["Clear"].property("kind"), "dangerOutline")
         self.assertFalse(queue._toolbar_buttons["Clear"].isEnabled())
         self.assertEqual(queue.value.suffix(), " mT")
 
         data = self.window.pages["Run data"]
-        self.assertEqual(data.status_pill.text(), "NO DATA")
+        self.assertEqual(data.status_pill.text(), "No data")
         self.assertEqual(data.status_pill.property("state"), "none")
         headers = [data.table.horizontalHeaderItem(i).text() for i in range(data.table.columnCount())]
         self.assertIn("Position (mm)", headers)
@@ -309,13 +350,14 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertIn("Geo incl. (°)", headers)
 
         plots = self.window.pages["Plots"]
-        self.assertEqual(plots.status_pill.text(), "NO DATA")
+        self.assertEqual(plots.status_pill.text(), "No data")
         self.assertEqual(plots.status_pill.property("state"), "none")
 
         commissioning = self.window.pages["Commissioning"]
         self.assertEqual(commissioning.track_stop.property("kind"), "danger")
         self.assertEqual(commissioning.track_abort.property("kind"), "danger")
-        self.assertEqual(commissioning.gate_pill.text(), "SIMULATED")
+        self.assertEqual(commissioning.gate_pill.text(), "Simulated")
+        self.assertEqual(commissioning.gate_pill.property("tone"), "warning")
 
         for size in ((1080, 700), (1440, 900)):
             self.window.resize(*size)
@@ -323,3 +365,34 @@ class DesktopWorkflowTests(unittest.TestCase):
                 self.window.show_page(name)
                 APP.processEvents()
                 self.assertFalse(self.window.grab().isNull(), f"failed to render {name} at {size}")
+
+    def test_home_next_step_and_logs_append_filter_and_clear_view(self):
+        home = self.window.pages["Overview"]
+        self.window.show_page("Overview")
+        primary = [b for b in home._next_buttons.values() if b.property("kind") == "primary"]
+        self.assertEqual([b.text() for b in primary], ["Add samples"])
+        self.add_recipe()
+        primary = [b for b in home._next_buttons.values() if b.property("kind") == "primary"]
+        self.assertEqual([b.text() for b in primary], ["Open run console"])
+        self.assertEqual(home.activity.item(0).text()[-len("Added CORE-01 to the queue"):], "Added CORE-01 to the queue")
+
+        logs = self.window.pages["Logs"]
+        self.window.show_page("Logs")
+        first = logs.text.item(0)
+        before = logs.text.count()
+        self.window.log_event("alpha event")
+        self.window.log_event("beta event")
+        self.assertEqual(logs.text.count(), before + 2)
+        self.assertIs(logs.text.item(0), first, "Logs must append, not rebuild")
+        logs.filter.setText("alpha")
+        shown = [logs.text.item(i).text() for i in range(logs.text.count()) if not logs.text.item(i).isHidden()]
+        self.assertEqual(len(shown), 1)
+        self.assertTrue(shown[0].endswith("alpha event"))
+        self.window.log_event("gamma event")
+        self.assertTrue(logs.text.item(logs.text.count() - 1).isHidden())
+        logs.filter.clear()
+        logs.clear_view()
+        self.assertEqual(logs.text.count(), 0)
+        self.assertGreater(len(self.window.events), 0, "Clear view must not drop recorded events")
+        self.window.log_event("delta event")
+        self.assertEqual(logs.text.count(), 1)

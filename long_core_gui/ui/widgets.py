@@ -6,8 +6,9 @@ from PySide6.QtCore import QEvent, QObject, QPointF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QRadialGradient
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QButtonGroup,
     QFrame,
-    QGraphicsDropShadowEffect,
+    QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
@@ -55,11 +56,165 @@ def page_title(title: str, subtitle: str) -> tuple[QLabel, QLabel]:
     return heading, caption
 
 
-def button(text: str, kind: str = "secondary") -> QPushButton:
+def button(text: str, kind: str = "secondary", *, tooltip: str = "") -> QPushButton:
     control = QPushButton(text)
     control.setProperty("kind", kind)
     control.setCursor(Qt.CursorShape.PointingHandCursor)
+    if tooltip:
+        control.setToolTip(tooltip)
     return control
+
+
+class PageHeader(QWidget):
+    """One header row per page, as in the UPB suite.
+
+    Title and a one-line subtitle on the left; the page's actions on the right
+    (at most one of them filled, the current task); an optional row of chips
+    below for facts about the current state.
+    """
+
+    def __init__(self, title: str, subtitle: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        text = QVBoxLayout()
+        text.setSpacing(1)
+        self.title, self.subtitle = page_title(title, subtitle)
+        self.subtitle.setVisible(bool(subtitle))
+        text.addWidget(self.title)
+        text.addWidget(self.subtitle)
+        row.addLayout(text, 1)
+        self.actions = QHBoxLayout()
+        self.actions.setSpacing(8)
+        row.addLayout(self.actions)
+        outer.addLayout(row)
+        self.chips = QHBoxLayout()
+        self.chips.setSpacing(6)
+        self._chip_row = QWidget()
+        self._chip_row.setLayout(self.chips)
+        self.chips.setContentsMargins(0, 0, 0, 0)
+        self._chip_row.setVisible(False)
+        outer.addWidget(self._chip_row)
+
+    def add_action(self, widget: QWidget) -> QWidget:
+        self.actions.addWidget(widget)
+        return widget
+
+    def add_chip(self, widget: QWidget) -> QWidget:
+        if self.chips.count() and self.chips.itemAt(self.chips.count() - 1).spacerItem():
+            self.chips.insertWidget(self.chips.count() - 1, widget)
+        else:
+            self.chips.addWidget(widget)
+            self.chips.addStretch()
+        self._chip_row.setVisible(True)
+        return widget
+
+
+class WorkPanel(QFrame):
+    """A titled glass panel: one containing surface per area."""
+
+    def __init__(self, title: str = "", parent: QWidget | None = None, *, margins: int = 12) -> None:
+        super().__init__(parent)
+        self.setObjectName("workPanel")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(margins, 10 if title else margins, margins, margins)
+        outer.setSpacing(8)
+        self.header = QHBoxLayout()
+        self.header.setSpacing(6)
+        self.title = QLabel(title)
+        self.title.setObjectName("panelTitle")
+        self.header.addWidget(self.title)
+        self.header.addStretch()
+        if title:
+            outer.addLayout(self.header)
+        self.body = QVBoxLayout()
+        self.body.setSpacing(8)
+        outer.addLayout(self.body, 1)
+
+    def add_header_widget(self, widget: QWidget) -> QWidget:
+        self.header.addWidget(widget)
+        return widget
+
+
+def chip(text: str = "", tone: str = "neutral") -> QLabel:
+    """A short fact or state chip; tone is neutral, accent, success, warning or danger."""
+    label = QLabel(text)
+    label.setObjectName("chip")
+    label.setProperty("tone", tone)
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+    return label
+
+
+def set_chip(label: QLabel, text: str, tone: str = "neutral") -> None:
+    if label.text() != text:
+        label.setText(text)
+    set_dynamic_property(label, "tone", tone)
+
+
+def notice(text: str, tone: str = "warning") -> QFrame:
+    """A tinted one-line notice (warning, danger, accent or success) with wrapping text."""
+    frame = QFrame()
+    frame.setObjectName("noticeCard")
+    frame.setProperty("tone", tone)
+    layout = QHBoxLayout(frame)
+    layout.setContentsMargins(12, 8, 12, 8)
+    label = QLabel(text)
+    label.setWordWrap(True)
+    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    layout.addWidget(label, 1)
+    frame.label = label  # type: ignore[attr-defined]
+    return frame
+
+
+class SegmentedControl(QFrame):
+    """One bordered group of mutually exclusive options (a view or mode switch)."""
+
+    def __init__(self, options: list[tuple[str, str]], value: str | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("segmentGroup")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(2)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self.buttons: dict[str, QPushButton] = {}
+        self._callbacks: list = []
+        for key, label in options:
+            control = button(label, "segment")
+            control.setCheckable(True)
+            self._group.addButton(control)
+            layout.addWidget(control)
+            self.buttons[key] = control
+            control.clicked.connect(lambda _checked=False, k=key: self._emit(k))
+        self.set_value(value if value is not None else options[0][0])
+
+    def value(self) -> str:
+        for key, control in self.buttons.items():
+            if control.isChecked():
+                return key
+        return ""
+
+    def set_value(self, key: str) -> None:
+        if key in self.buttons:
+            self.buttons[key].setChecked(True)
+
+    def on_change(self, callback) -> None:
+        self._callbacks.append(callback)
+
+    def _emit(self, key: str) -> None:
+        for callback in self._callbacks:
+            callback(key)
+
+
+def divider() -> QFrame:
+    line = QFrame()
+    line.setObjectName("divider")
+    line.setFrameShape(QFrame.Shape.NoFrame)
+    return line
 
 
 def status_pill(text: str = "NO DATA", state: str = "none") -> QLabel:
@@ -165,11 +320,10 @@ class MetricCard(QFrame):
         super().__init__()
         self.setObjectName("metricCard")
         self.setProperty("tone", tone)
-        glass_shadow(self)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 15)
-        layout.setSpacing(6)
-        eyebrow = QLabel(label.upper())
+        layout.setContentsMargins(14, 10, 14, 11)
+        layout.setSpacing(2)
+        eyebrow = QLabel(label[:1].upper() + label[1:])
         eyebrow.setObjectName("eyebrow")
         self.value = QLabel(value)
         self.value.setObjectName("metricValue")
@@ -180,14 +334,15 @@ class MetricCard(QFrame):
 
 
 class GlassCanvas(QWidget):
-    """Diffused, static backdrop: glass stays legible without platform blur APIs."""
+    """The UPB suite wallpaper: the window colour with three soft radial glows."""
 
     def paintEvent(self, event) -> None:
         pal = active_palette()
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(pal.canvas_bg))
+        reach = max(self.width(), self.height())
         for x, y, radius, color, alpha in pal.canvas_glows:
-            gradient = QRadialGradient(QPointF(self.width() * x, self.height() * y), self.width() * radius)
+            gradient = QRadialGradient(QPointF(self.width() * x, self.height() * y), reach * radius)
             tint = QColor(color)
             tint.setAlpha(alpha)
             gradient.setColorAt(0, tint)
@@ -197,12 +352,13 @@ class GlassCanvas(QWidget):
 
 
 def glass_shadow(widget: QWidget) -> None:
-    shadow = QGraphicsDropShadowEffect(widget)
-    shadow.setBlurRadius(22)
-    shadow.setOffset(0, 4)
-    r, g, b, a = active_palette().shadow_rgba
-    shadow.setColor(QColor(r, g, b, a))
-    widget.setGraphicsEffect(shadow)
+    """Kept for callers; panels no longer use a drop-shadow effect.
+
+    QGraphicsDropShadowEffect renders the whole widget offscreen on every
+    paint, which made pages with many cards slow to repaint. The UPB suite's
+    panels use a border and a translucent surface instead.
+    """
+    del widget
 
 
 class HeaderUpdateButton(CheckUpdatesButton):

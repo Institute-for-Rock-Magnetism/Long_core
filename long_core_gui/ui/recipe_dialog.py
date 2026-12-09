@@ -9,7 +9,7 @@ from ..domain import (QueueStep, MeasurementMode, MeasurementType, TreatmentType
 class RecipeDialog(QDialog):
     def __init__(self, step: QueueStep, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"Recipe · {step.sample.sample_id}")
+        self.setWindowTitle(f"Recipe for {step.sample.sample_id}")
         self.resize(570, 620)
         self.step = step
         self.fields = {}
@@ -25,7 +25,8 @@ class RecipeDialog(QDialog):
             self.choices[key] = field; form.addRow(title, field)
         self.treatment_value = QLineEdit("" if step.treatment_value is None else str(step.treatment_value))
         self.pause_seconds = QLineEdit("" if step.pause_seconds is None else str(step.pause_seconds))
-        form.addRow("Amplitude / temperature", self.treatment_value)
+        self.treatment_value.setToolTip("Field amplitude (mT, G or Oe) or furnace temperature (°C), depending on the treatment.")
+        form.addRow("Treatment value", self.treatment_value)
         form.addRow("Pause duration (s)", self.pause_seconds)
         tabs.addTab(recipe, "Recipe")
         data["continuous"] = data.get("continuous") or ContinuousMeasurementParameters().to_dict()
@@ -51,7 +52,7 @@ class RecipeDialog(QDialog):
             for key, label in labels.items():
                 value = values.get(key)
                 text = ", ".join(str(v) for v in value) if isinstance(value, list) else ("" if value is None else str(value))
-                field = QLineEdit(text); field.setPlaceholderText("Optional / unspecified")
+                field = QLineEdit(text); field.setPlaceholderText("Optional")
                 self.fields[section, key] = field
                 form.addRow(label, field)
             scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(panel)
