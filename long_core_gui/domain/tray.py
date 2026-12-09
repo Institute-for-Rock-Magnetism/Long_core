@@ -57,6 +57,16 @@ def validate_tray(steps: Iterable[QueueStep], geometry: TrackGeometry) -> tuple[
                             "give each specimen its own holder")
         else:
             seen[step.holder] = step.sample.sample_id
+    if geometry.tray_kind == "continuous" and steps:
+        error("tray", "the active tray is a u-channel (continuous) tray with no holders; "
+                      "select a discrete tray on the Home page for a holder run")
+    # LabVIEW Truncate Tray Array.vi: "A GAP was found in the sample list for
+    # the tray(s)". The IRM database shows every tray filled from holder 1 on.
+    used = sorted(seen)
+    if used and used != list(range(1, len(used) + 1)):
+        empty = [holder for holder in range(1, used[-1] + 1) if holder not in seen]
+        error("holder", "A GAP was found in the sample list for the tray: fill the holders from holder 1 with no "
+                        f"empty holder in between ({_holders_empty(empty)})")
     treatments = {_treatment_key(step) for step in steps}
     if len(treatments) > 1:
         error("treatment", "every specimen on the tray gets the same treatment, because the whole tray passes "
@@ -64,6 +74,12 @@ def validate_tray(steps: Iterable[QueueStep], geometry: TrackGeometry) -> tuple[
     if errors:
         raise DomainValidationError(errors)
     return tray_steps(steps)
+
+
+def _holders_empty(holders: list[int]) -> str:
+    if len(holders) == 1:
+        return f"holder {holders[0]} is empty"
+    return f"holders {', '.join(map(str, holders))} are empty"
 
 
 def _treatment_key(step: QueueStep) -> tuple:

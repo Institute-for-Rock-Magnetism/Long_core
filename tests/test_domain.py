@@ -214,10 +214,11 @@ def test_track_geometry_holders_and_queue_step_cup():
 
     g = TrackGeometry(leader_length_cm=9.0, holder_offset_cm=5.0, holder_spacing_cm=10.0)
     assert MAX_TRAY_HOLDERS == 8 and g.holder_count == 8
-    assert g.holder_centers_cm == (-4.0, 6.0, 16.0, 26.0, 36.0, 46.0, 56.0, 66.0)
+    # Measured from the tray reference point (LabVIEW caption; IRM database positions 5, 25, ..., 145).
+    assert g.holder_centers_cm == (5.0, 15.0, 25.0, 35.0, 45.0, 55.0, 65.0, 75.0)
     # The reference position that puts a holder under the SQUID moves by one spacing per holder.
     squid = g.station(StationKind.SQUID).position_cm
-    assert g.reference_for_holder(1, StationKind.SQUID) == squid - g.away_sign * -4.0
+    assert g.reference_for_holder(1, StationKind.SQUID) == squid - g.away_sign * 5.0
     assert abs(g.reference_for_holder(1, StationKind.SQUID) - g.reference_for_holder(2, StationKind.SQUID)) == 10.0
     edited = g.with_holders(6.5, 9.5, 8)
     assert {"holder_offset_cm", "holder_spacing_cm", "holder_count"} <= edited.calibrated

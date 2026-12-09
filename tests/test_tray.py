@@ -97,7 +97,7 @@ def test_tray_run_action_order_with_treatment_before():
 
 def test_tray_treatment_after_runs_once_after_last_holder_and_homing_policies():
     steps = (disc("A", 1, TreatmentType.DEGAUSS_ARM_AXIAL, 20.0, TreatmentOrder.AFTER_MEASUREMENT),
-             disc("B", 4, TreatmentType.DEGAUSS_ARM_AXIAL, 20.0, TreatmentOrder.AFTER_MEASUREMENT))
+             disc("B", 2, TreatmentType.DEGAUSS_ARM_AXIAL, 20.0, TreatmentOrder.AFTER_MEASUREMENT))
     actions = ActionBuilder().build(QueuePlan(steps, HomingPolicy.EVERY_RUN), GEOMETRY)
     ops = shape(actions)
     assert ops[0] == ("MOVE", "Home", None) and ops[1] == ("MOVE", "Load", None)
@@ -178,20 +178,20 @@ class TrayRunEngineTests(unittest.TestCase):
 
     def test_each_holder_goes_to_the_squid_and_readings_carry_holder_and_position(self):
         geometry = self.store.snapshot().geometry
-        steps = (disc("A", 1), disc("B", 3))
+        steps = (disc("A", 1), disc("B", 2))
         self.engine.start(ActionBuilder().build(QueuePlan(steps, HomingPolicy.EVERY_QUEUE), geometry))
         pump_until(lambda: not self.engine.active, timeout=10)
         self.assertEqual(self.engine.state, "Completed")
 
         samples = [r for r in self.records if r["daq_type"] == "Sample"]
-        self.assertEqual([(r["sample_id"], r["holder"]) for r in samples], [("A", 1), ("B", 3)])
+        self.assertEqual([(r["sample_id"], r["holder"]) for r in samples], [("A", 1), ("B", 2)])
         for record in samples:
             self.assertAlmostEqual(record["position_mm"], geometry.holder_center_cm(record["holder"]) * 10)
         backgrounds = [r for r in self.records if r["daq_type"] == "Background"]
-        self.assertEqual([(r["holder"], r["position_mm"]) for r in backgrounds], [(1, None), (3, None)])
+        self.assertEqual([(r["holder"], r["position_mm"]) for r in backgrounds], [(1, None), (2, None)])
 
         # The tray reference stops where each holder's centre is under the SQUID, with that holder active.
-        for holder in (1, 3):
+        for holder in (1, 2):
             steps_at = cm_to_steps(geometry.reference_for_holder(holder, StationKind.SQUID), geometry)
             self.assertTrue(any(
                 s.simulated_track.last and s.simulated_track.last.position_steps == steps_at
@@ -199,8 +199,8 @@ class TrayRunEngineTests(unittest.TestCase):
                 for s in self.snapshots
             ), holder)
         loaded = [s.tray_contents for s in self.snapshots if s.tray_contents]
-        self.assertTrue(loaded and set(loaded) == {((1, "A"), (3, "B"))})
-        self.assertEqual([h for h in dict.fromkeys(s.active_holder for s in self.snapshots) if h], [1, 3])
+        self.assertTrue(loaded and set(loaded) == {((1, "A"), (2, "B"))})
+        self.assertEqual([h for h in dict.fromkeys(s.active_holder for s in self.snapshots) if h], [1, 2])
         # Cleared after the run; the homing at the start is recorded.
         final = self.store.snapshot()
         self.assertEqual((final.tray_contents, final.active_holder), ((), None))

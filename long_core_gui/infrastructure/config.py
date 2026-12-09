@@ -8,6 +8,8 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Mapping
 
+from ..domain.track_setup import apply_site_values
+from ..domain.tray_profiles import TrayProfile, sync_profiles
 from ..domain.twin import TrackGeometry
 
 APPLICATION_CONFIG_VERSION = 1
@@ -320,9 +322,16 @@ class ApplicationConfig:
     instruments: InstrumentConfig = field(default_factory=InstrumentConfig)
     track_commissioning: TrackCommissioningLimits = field(default_factory=TrackCommissioningLimits)
     simulation_speed: float = 10.0
-    track_geometry: TrackGeometry = field(default_factory=TrackGeometry)
+    # Placeholders, with any recorded site values (domain/track_setup.SITE_VALUES) dropped in.
+    track_geometry: TrackGeometry = field(default_factory=lambda: apply_site_values(TrackGeometry()))
     motor_test: MotorTestLimits = field(default_factory=MotorTestLimits)
     irm_database: IrmDatabaseSettings = field(default_factory=IrmDatabaseSettings)
+    # Named tray types; track_geometry holds the active one's values and the
+    # active profile mirrors it (domain/tray_profiles.py). Empty means "make
+    # the current holder geometry the default profile" (configs saved before
+    # tray types).
+    trays: tuple[TrayProfile, ...] = ()
+    active_tray: str = ""
 
     def __post_init__(self) -> None:
         if self.version != APPLICATION_CONFIG_VERSION:
@@ -360,6 +369,37 @@ class ApplicationConfig:
             raise ConfigValidationError("motor_test must be MotorTestLimits")
         if not isinstance(self.irm_database, IrmDatabaseSettings):
             raise ConfigValidationError("irm_database must be IrmDatabaseSettings")
+        if any(not isinstance(tray, TrayProfile) for tray in self.trays):
+            raise ConfigValidationError("trays must be TrayProfile values")
+        try:
+            trays, active = sync_profiles(tuple(self.trays), self.active_tray, self.track_geometry)
+        except ValueError as exc:
+            raise ConfigValidationError(str(exc)) from exc
+        object.__setattr__(self, "trays", trays)
+        object.__setattr__(self, "active_tray", active)
+
+    @property
+    def tray(self) -> TrayProfile:
+        """The active tray profile."""
+        return next(tray for tray in self.trays if tray.name == self.active_tray)
+
+    def with_active_tray(self, name: str) -> "ApplicationConfig":
+        """Select another tray type: its values replace the tray fields of track_geometry."""
+        profile = next((tray for tray in self.trays if tray.name == name), None)
+        if profile is None:
+            raise ConfigValidationError(f"no tray named {name!r}")
+        return replace(self, track_geometry=profile.apply_to(self.track_geometry), active_tray=name)
+
+    def with_tray(self, profile: TrayProfile, *, select: bool = False) -> "ApplicationConfig":
+        """Add or replace a tray profile (by name); select it when asked or when it is active."""
+        if any(tray.name == profile.name for tray in self.trays):
+            trays = tuple(profile if tray.name == profile.name else tray for tray in self.trays)
+        else:
+            trays = self.trays + (profile,)
+        config = replace(self, trays=trays)
+        if select or profile.name == self.active_tray:
+            config = replace(config, track_geometry=profile.apply_to(config.track_geometry), active_tray=profile.name)
+        return config
 
     def to_dict(self) -> dict[str, Any]:
         values = self._to_dict()
@@ -395,6 +435,8 @@ class ApplicationConfig:
             "irm_database": {
                 name: getattr(self.irm_database, name) for name in IrmDatabaseSettings.__dataclass_fields__
             },
+            "trays": [tray.to_dict() for tray in self.trays],
+            "active_tray": self.active_tray,
         }
 
     @classmethod
@@ -417,9 +459,14 @@ class ApplicationConfig:
                 values["irm_database"] = IrmDatabaseSettings(**values["irm_database"])
             if "track_geometry" in values:
                 try:
-                    values["track_geometry"] = TrackGeometry.from_dict(values["track_geometry"])
+                    values["track_geometry"] = apply_site_values(TrackGeometry.from_dict(values["track_geometry"]))
                 except ValueError as exc:
                     raise ConfigValidationError(f"invalid track_geometry: {exc}") from exc
+            if "trays" in values:
+                try:
+                    values["trays"] = tuple(TrayProfile.from_dict(tray) for tray in values["trays"])
+                except ValueError as exc:
+                    raise ConfigValidationError(f"invalid trays: {exc}") from exc
             return cls(**values)
         except TypeError as exc:
             raise ConfigValidationError("invalid application config") from exc

@@ -156,7 +156,7 @@ class TrayCupTests(_QueueCase):
 
     def test_apply_steps_keeps_sample_and_cup_for_the_next_demag_step(self):
         self.add_manual("A", "B", "C")
-        self.queue.set_cup(2, 7)
+        self.queue.set_cup(2, 1)  # swap C into cup 1: the tray stays filled from cup 1
         before = [(s.sample, s.holder) for s in self.window.queue_steps]
         self.queue.treatment.setCurrentText(TreatmentType.FURNACE.value)
         self.queue.value.setValue(300.0)
