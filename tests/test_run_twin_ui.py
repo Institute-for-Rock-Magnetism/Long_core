@@ -55,7 +55,6 @@ class RunPageTwinTests(unittest.TestCase):
         queue = self.window.pages["Queue"]
         queue.sample_id.setText("CORE-01")
         queue.mode.setCurrentText(MeasurementMode.DISCRETE.value)
-        queue.positions.setText("0, 10, 20")
         queue.add_step()
 
     def test_run_page_has_twin_above_resizable_plan(self):

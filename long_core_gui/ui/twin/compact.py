@@ -108,6 +108,8 @@ class RunTwinPanel(QFrame):
             parts.append(f"line {q.queue_line_index} of {q.queue_line_total}")
         if q.sample_id:
             parts.append(q.sample_id)
+        if snap.active_holder is not None:
+            parts.append(f"cup {snap.active_holder}")
         if q.action_total > 0:
             action = f"action {q.action_index} of {q.action_total}"
             if q.action_name:
