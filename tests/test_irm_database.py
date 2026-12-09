@@ -19,8 +19,8 @@ from long_core_gui.services.irm_database import (
 
 
 def test_queries_match_the_labview_vis():
-    # get_usernames.vi: Select Data on irm_users, column user.
-    assert USERS_SQL == "SELECT `user` FROM `irm_users`"
+    # get_usernames.vi: Select Data on irm_users (column user in LabVIEW, IRM_user in irm_dbview).
+    assert USERS_SQL == "SELECT * FROM `irm_users`"
     # get_specimens.vi string constant, with the owner as a parameter.
     assert SPECIMENS_SQL.startswith("SELECT IRM_Specimens.* FROM `IRM_Specimens` WHERE IRM_Specimens.`Specimen_owner` LIKE")
     assert REM_PROP_COLUMNS[:4] == ("SpecOwner", "SpecID", "Date", "Time")
@@ -44,6 +44,31 @@ def test_users_and_specimens_by_owner_prefix():
     db.close()
     with pytest.raises(IrmDatabaseError):
         db.users()
+
+
+def test_users_column_is_found_in_either_schema():
+    import sqlite3
+    from long_core_gui.infrastructure.irm_database import IrmDatabase
+
+    for column, extra in (("user", ""), ("IRM_user", ", `Key` INT, `Last_name` TEXT")):  # LabVIEW, irm_dbview
+        connection = sqlite3.connect(":memory:")
+        connection.execute(f"CREATE TABLE irm_users (`{column}` TEXT{extra})")
+        connection.executemany(f"INSERT INTO irm_users (`{column}`) VALUES (?)", [("b",), ("A",), ("",)])
+        assert IrmDatabase(connection, "t").users() == ["A", "b"]
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE irm_users (`Key` INT)")
+    with pytest.raises(IrmDatabaseError, match="no login column"):
+        IrmDatabase(connection, "t").users()
+
+
+def test_irm_dbview_specimen_columns():
+    columns = ["Key", "Specimen_ID", "Specimen_owner", "Specimen_description", "Specimen_azimuth", "Specimen_plunge",
+               "Specimen_volume", "Specimen_mass[g]", "Expedition", "Locality", "Site", "Sample", "Z_coordinate",
+               "Batch_ID", "synthetic_material", "mineral", "Specimen_length[cm]", "Specimen_area[cm2]"]
+    row = [7, "U1", "someone", "u-channel", 12.0, 90.0, 30.0, 41.5, None, None, None, "S1", None, "B1", None, None, 148.0, 4.0]
+    s = specimen_from_row(columns, row)
+    assert (s.specimen_id, s.owner, s.description, s.batch_id, s.key) == ("U1", "someone", "u-channel", "B1", "7")
+    assert (s.azimuth_deg, s.plunge_deg, s.mass_g, s.volume_cc, s.length_cm) == (12.0, 90.0, 41.5, 30.0, 148.0)
 
 
 def test_specimen_columns_matched_by_name_and_nulls_kept_unset():
