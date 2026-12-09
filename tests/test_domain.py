@@ -201,3 +201,45 @@ class CalculationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_track_geometry_holders_and_queue_step_cup():
+    import pytest
+
+    from long_core_gui.domain import MeasurementMode, MeasurementType, QueueStep, SampleMetadata, TreatmentOrder, TreatmentType
+    from long_core_gui.domain.models import DiscreteMeasurementParameters, DomainValidationError
+    from long_core_gui.domain.twin import MAX_TRAY_HOLDERS, StationKind, TrackGeometry
+
+    g = TrackGeometry(leader_length_cm=9.0, holder_offset_cm=5.0, holder_spacing_cm=10.0)
+    assert MAX_TRAY_HOLDERS == 8 and g.holder_count == 8
+    assert g.holder_centers_cm == (-4.0, 6.0, 16.0, 26.0, 36.0, 46.0, 56.0, 66.0)
+    # The reference position that puts a holder under the SQUID moves by one spacing per holder.
+    squid = g.station(StationKind.SQUID).position_cm
+    assert g.reference_for_holder(1, StationKind.SQUID) == squid - g.away_sign * -4.0
+    assert abs(g.reference_for_holder(1, StationKind.SQUID) - g.reference_for_holder(2, StationKind.SQUID)) == 10.0
+    edited = g.with_holders(6.5, 9.5, 8)
+    assert {"holder_offset_cm", "holder_spacing_cm", "holder_count"} <= edited.calibrated
+    assert TrackGeometry.from_dict(edited.to_dict()) == edited
+    old = g.to_dict()
+    for key in TrackGeometry.HOLDERS:
+        old.pop(key)
+    assert TrackGeometry.from_dict(old).holder_count == 8  # configs saved before holders still load
+    for bad in ({"holder_count": 9}, {"holder_count": 0}, {"holder_spacing_cm": 0.0}, {"holder_offset_cm": 60.0, "holder_spacing_cm": 10.0}):
+        with pytest.raises(ValueError):
+            TrackGeometry(**bad)
+
+    def step(holder, mode=MeasurementMode.DISCRETE):
+        return QueueStep(
+            SampleMetadata("S1"), MeasurementType.MAGNETIC_MOMENT, TreatmentType.NONE, TreatmentOrder.AFTER_MEASUREMENT,
+            measurement_mode=mode, discrete=DiscreteMeasurementParameters((0.0,)) if mode is MeasurementMode.DISCRETE else None,
+            holder=holder,
+        )
+
+    assert step(3).holder == 3
+    assert QueueStep.from_dict(step(3).to_dict()).holder == 3
+    legacy = step(None).to_dict()
+    legacy.pop("holder")
+    assert QueueStep.from_dict(legacy).holder is None
+    for bad in (0, 9, True, "2"):
+        with pytest.raises(DomainValidationError):
+            step(bad)

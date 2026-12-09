@@ -52,6 +52,10 @@ def _finite(value):
         return False
 
 
+# LabVIEW "Maxium Number of Discrete Samples Allowed" (Discrete Sample Selection.vi): 8.
+MAX_TRAY_HOLDERS = 8
+
+
 @dataclass(frozen=True, slots=True)
 class TrackGeometry:
     """Translation Data in cm and cm/s, with x increasing from the left limit.
@@ -62,6 +66,13 @@ class TrackGeometry:
     Home offset is inward from its limit. Tray offset is signed inward from
     the home switch to the tray reference. Tray extents increase away from
     the home end, with the sample starting at the tray reference.
+
+    Discrete holders follow LabVIEW Translation Data (Set Up Sample Handler
+    Discrete.vi): ``holder_offset_cm`` is Center Offset, from the top (home-end
+    edge) of the tray to the centre of holder 1; ``holder_spacing_cm`` is Center
+    Separation between holder centres; ``holder_count`` is Max # of Discrete
+    Samples. Default values are placeholders until the recovered LabVIEW values
+    are confirmed (reconstructions/sample_handler/DISCRETE_HOLDER_GEOMETRY.md).
     """
 
     track_length_cm: float = 170.0
@@ -83,6 +94,9 @@ class TrackGeometry:
     cw_limit_bit: int | None = None
     calibrated: frozenset[str] = frozenset()
     vp_sign: str = "negative"
+    holder_offset_cm: float = 5.0
+    holder_spacing_cm: float = 10.0
+    holder_count: int = MAX_TRAY_HOLDERS
 
     VELOCITIES: ClassVar[tuple[str, ...]] = (
         "sensor_velocity_cm_s", "degauss_velocity_cm_s",
@@ -90,9 +104,10 @@ class TrackGeometry:
     )
     EXTENTS: ClassVar[tuple[str, ...]] = ("leader_length_cm", "sample_length_cm", "trailer_length_cm")
     INPUT_BITS: ClassVar[tuple[str, ...]] = ("home_switch_bit", "ccw_limit_bit", "cw_limit_bit")
+    HOLDERS: ClassVar[tuple[str, ...]] = ("holder_offset_cm", "holder_spacing_cm", "holder_count")
     SCALARS: ClassVar[frozenset[str]] = frozenset((
         "track_length_cm", "steps_per_cm", "full_tray_length_cm", "home_offset_cm",
-        "tray_offset_cm", "home_side", "vp_sign", *VELOCITIES, *EXTENTS, *INPUT_BITS,
+        "tray_offset_cm", "home_side", "vp_sign", *VELOCITIES, *EXTENTS, *INPUT_BITS, *HOLDERS,
     ))
 
     def __post_init__(self):
@@ -110,6 +125,12 @@ class TrackGeometry:
             raise ValueError("home offset must be within the track")
         if abs(self.tray_offset_cm) > self.track_length_cm:
             raise ValueError("tray offset must be within the track length")
+        if type(self.holder_count) is not int or not 1 <= self.holder_count <= MAX_TRAY_HOLDERS:
+            raise ValueError(f"holder_count must be a whole number from 1 to {MAX_TRAY_HOLDERS}")
+        if self.holder_offset_cm < 0 or self.holder_spacing_cm <= 0:
+            raise ValueError("holder offset must be zero or more and holder spacing positive")
+        if self.holder_offset_cm + (self.holder_count - 1) * self.holder_spacing_cm > self.full_tray_length_cm:
+            raise ValueError("every holder must sit on the tray")
         lengths = tuple(getattr(self, name) for name in self.EXTENTS)
         if min(lengths) < 0 or sum(lengths) > self.full_tray_length_cm:
             raise ValueError("leader, sample and trailer extents must fit on the tray")
@@ -142,6 +163,36 @@ class TrackGeometry:
         """Leader, sample and trailer intervals from the tray reference."""
         end = self.sample_length_cm
         return (-self.leader_length_cm, 0.0), (0.0, end), (end, end + self.trailer_length_cm)
+
+    @property
+    def tray_top_cm(self) -> float:
+        """Top (home-end edge) of the tray, from the tray reference."""
+        return -self.leader_length_cm
+
+    @property
+    def holder_centers_cm(self) -> tuple[float, ...]:
+        """Centre of holders 1..holder_count, from the tray reference (as tray_extents_cm)."""
+        top = self.tray_top_cm
+        return tuple(top + self.holder_offset_cm + i * self.holder_spacing_cm for i in range(self.holder_count))
+
+    def holder_center_cm(self, holder: int) -> float:
+        if type(holder) is not int or not 1 <= holder <= self.holder_count:
+            raise ValueError(f"holder must be 1 to {self.holder_count}")
+        return self.holder_centers_cm[holder - 1]
+
+    def reference_for_holder(self, holder: int, kind: "StationKind") -> float:
+        """Track position of the tray reference that puts the holder's centre at a station."""
+        return self.station(kind).position_cm - self.away_sign * self.holder_center_cm(holder)
+
+    def with_holders(
+        self, offset_cm: float, spacing_cm: float, count: int, calibrated: bool = True,
+    ) -> "TrackGeometry":
+        fields = set(self.calibrated)
+        fields = fields | set(self.HOLDERS) if calibrated else fields - set(self.HOLDERS)
+        return replace(
+            self, holder_offset_cm=offset_cm, holder_spacing_cm=spacing_cm, holder_count=count,
+            calibrated=frozenset(fields),
+        )
 
     @property
     def away_sign(self) -> int:
@@ -317,10 +368,15 @@ class InstrumentState:
     version: int = 0
     generated_at: float = 0.0
     simulated_track: TrackState = TrackState()
+    # (holder, sample_id) for each loaded holder, and the holder now being
+    # measured or treated (None between holders or with no tray run).
+    tray_contents: tuple[tuple[int, str], ...] = ()
+    active_holder: int | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "coils", MappingProxyType(dict(self.coils)))
         object.__setattr__(self, "alarms", tuple(self.alarms))
+        object.__setattr__(self, "tray_contents", tuple((int(h), str(s)) for h, s in self.tray_contents))
 
 
 _DEFAULT_GEOMETRY = TrackGeometry()
