@@ -25,7 +25,8 @@ from .theme import DARK_THEME, LIGHT_THEME, apply_theme, load_saved_theme, save_
 from .widgets import GlassCanvas, HeaderUpdateButton, set_dynamic_property
 from .commissioning import CommissioningPage
 from .motor_test import MotorTestPage
-from .pages import InstrumentsPage, LogsPage, OverviewPage, PlotsPage, QueuePage, RunPage
+from .pages import InstrumentsPage, LogsPage, OverviewPage, QueuePage, RunPage
+from .results_page import ResultsPage
 from .twin import InstrumentTwinPage
 
 
@@ -74,7 +75,7 @@ class MainWindow(QMainWindow):
         ("Measure", ("Overview", "Queue", "Run", "Twin", "Plots", "Run data", "Database")),
         ("Instrument", ("Instruments", "Commissioning", "Motor test", "Logs")),
     )
-    NAV_LABELS = {"Overview": "Home", "Motor test": "Motor"}
+    NAV_LABELS = {"Overview": "Home", "Plots": "Results", "Motor test": "Motor"}
 
     def _build_ui(self) -> None:
         central = GlassCanvas(); shell = QHBoxLayout(central); shell.setContentsMargins(12, 4, 12, 8); shell.setSpacing(12)
@@ -96,7 +97,7 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.pages = {
             "Overview": OverviewPage(self), "Queue": QueuePage(self), "Run": RunPage(self),
-            "Twin": InstrumentTwinPage(self), "Plots": PlotsPage(self), "Run data": DataPage(self), "Database": None,
+            "Twin": InstrumentTwinPage(self), "Plots": ResultsPage(self), "Run data": DataPage(self), "Database": None,
             "Instruments": InstrumentsPage(self), "Commissioning": CommissioningPage(self), "Motor test": MotorTestPage(self),
             "Logs": LogsPage(self),
         }
