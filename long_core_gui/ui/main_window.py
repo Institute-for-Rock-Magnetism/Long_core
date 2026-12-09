@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import logging
 from pathlib import Path
@@ -13,7 +14,9 @@ from PySide6.QtWidgets import (
     QStackedWidget, QStatusBar, QVBoxLayout, QWidget,
 )
 
-from ..domain import Action, ActionBuilder, HomingPolicy, QueuePlan, QueueStep
+from ..domain import Action, ActionBuilder, ActionOpcode, DomainValidationError, HomingPolicy, MoveTarget, QueuePlan, QueueStep
+from ..domain.tray import TrayTarget, TrayTargetKind, is_tray_run, tray_steps
+from ..domain.twin import StationKind, TrackGeometry
 from ..infrastructure import ApplicationConfig
 from ..services.run_engine import RunEngine
 from ..services.storage import WorkspaceRepository
@@ -25,7 +28,7 @@ from .icons import nav_icon
 from .theme import DARK_THEME, LIGHT_THEME, apply_theme, load_saved_theme, save_theme, style_token
 from .widgets import GlassCanvas, HeaderUpdateButton, set_dynamic_property
 from .commissioning import CommissioningPage
-from .motor_test import MotorTestPage
+from .motor_test import SPEEDS, MotorTestPage
 from .pages import InstrumentsPage, LogsPage, OverviewPage, QueuePage, RunPage
 from .results_page import ResultsPage
 from .twin import InstrumentTwinPage
@@ -60,6 +63,12 @@ class MainWindow(QMainWindow):
         self.engine.failed.connect(self._on_failure)
         self.engine.finished.connect(self._on_finished)
         self.engine.checkpoint.connect(self._checkpoint)
+        # Homing and click-to-move run on their own engine so they never touch
+        # the Run page, run records or results.
+        self.motion = RunEngine(self, self.instrument_state, config.simulation_speed)
+        self._motion_job = ""
+        self.motion.failed.connect(lambda message: self.log_event(f"Track motion failed: {message}", logging.ERROR))
+        self.motion.finished.connect(self._on_motion_finished)
         self.setWindowTitle("Long Core Control")
         icon_path = Path(__file__).resolve().parent / "assets" / "long-core-control.png"
         if icon_path.exists():
@@ -67,6 +76,7 @@ class MainWindow(QMainWindow):
         self.resize(1440, 900)
         self.setMinimumSize(1080, 700)
         self._build_ui()
+        self._guard_run_preview()
         self.set_theme(self.theme_mode, persist=False)
         self._restore()
         self.show_page("Overview")
@@ -335,22 +345,88 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.log_event(f"Could not save workspace: {exc}", logging.ERROR)
 
+    # ---------------------------------------------------------------- runs
+
+    def run_steps(self) -> tuple[QueueStep, ...]:
+        """Queue steps the next run takes.
+
+        With any holder set this is a tray run: only the steps on the tray, in
+        holder order; the others stay queued for a later run. Otherwise every
+        queue step runs as before.
+        """
+        steps = tuple(self.queue_steps)
+        return tray_steps(steps) if is_tray_run(steps) else steps
+
+    def build_run_actions(self) -> tuple[Action, ...]:
+        """The action list start_run would execute now, pre-run homing included.
+
+        Raises DomainValidationError with a plain message when the run cannot
+        be built (duplicate holders, too many specimens, Magnetic
+        Susceptibility, ...). Returns () for an empty queue.
+        """
+        steps = self.run_steps()
+        if not steps:
+            return ()
+        actions = ActionBuilder().build(QueuePlan(steps, self.homing), self.config.track_geometry)
+        if not self._homes_first(actions):
+            actions = self._homing_actions("pre-run home") + actions
+        return actions
+
+    @staticmethod
+    def _homes_first(actions: tuple[Action, ...]) -> bool:
+        return bool(actions) and actions[0].opcode is ActionOpcode.MOVE and actions[0].move_target is MoveTarget.HOME
+
+    @staticmethod
+    def _homing_actions(purpose: str = "home track", velocity_cm_s: float | None = None) -> tuple[Action, ...]:
+        """The homing routine: one MOVE Home (Looking for Home Switch, then Move Done)."""
+        parameters = {} if velocity_cm_s is None else {"velocity_cm_s": velocity_cm_s}
+        return (Action(ActionOpcode.MOVE, purpose=purpose, move_target=MoveTarget.HOME, parameters=parameters),)
+
+    def _guard_run_preview(self) -> None:
+        """Show the plan start_run would execute; show a refused plan as text, never raise."""
+        page = self.pages["Run"]
+        original = page.preview
+
+        def preview() -> None:
+            if self.engine.active or not self.queue_steps:
+                return original()
+            try:
+                actions = self.build_run_actions()
+            except DomainValidationError as exc:
+                page.actions.setPlainText(f"Cannot build this run: {exc}")
+                return
+            page.actions.setPlainText("\n".join(self._format_action(i, a) for i, a in enumerate(actions, 1)))
+
+        page.preview = preview
+
     def start_run(self) -> None:
         if not self.queue_steps or self.engine.active: return
+        if self.motion.active:
+            QMessageBox.information(self, "Track moving", "Wait for the track to stop before starting a run."); return
         if not self.config.simulation_mode:
             QMessageBox.warning(self, "Hardware execution unavailable", "Live execution requires verified instrument adapters. Enable simulation to run a queue.")
             return
         run_page: RunPage = self.pages["Run"]
         self.homing = HomingPolicy(run_page.homing.currentText())
+        steps = self.run_steps()
         try:
-            actions = ActionBuilder().build(QueuePlan(tuple(self.queue_steps), self.homing))
+            # Runs are simulated in every mode, so the pre-run homing is simulated too.
+            actions = self.build_run_actions()
         except Exception as exc:
             QMessageBox.warning(self, "Cannot build run", str(exc)); return
         run_page.actions.setPlainText("\n".join(self._format_action(index, action) for index, action in enumerate(actions, 1)))
-        self.log_event(f"Built {len(actions)} actions for {len(self.queue_steps)} queue step(s)")
+        if is_tray_run(steps):
+            holders = ", ".join(str(step.holder) for step in steps)
+            waiting = len(self.queue_steps) - len(steps)
+            self.log_event(f"Tray run: {len(steps)} specimen(s) in holders {holders}"
+                           + (f"; {waiting} step(s) stay queued for a later run" if waiting else ""))
+            if not self.config.track_geometry.holders_calibrated:
+                self.log_event("Holder positions are placeholders until the tray's Center Offset and "
+                               "Center Separation are measured and saved", logging.WARNING)
+        self.log_event(f"Built {len(actions)} actions for {len(steps)} queue step(s)")
         run_page.progress.setValue(0)
         self.engine.start(actions)
-        self._run_record = {"run_id": self.engine.run_id, "state": "Running", "started_at": datetime.now().astimezone().isoformat(), "plan": QueuePlan(tuple(self.queue_steps), self.homing).to_dict(), "actions": len(actions), "mode": "simulation"}
+        self._run_record = {"run_id": self.engine.run_id, "state": "Running", "started_at": datetime.now().astimezone().isoformat(), "plan": QueuePlan(steps, self.homing).to_dict(), "actions": len(actions), "mode": "simulation"}
         try:
             self.repository.save_run(self._run_record, self.results)
         except OSError as exc:
@@ -362,11 +438,171 @@ class MainWindow(QMainWindow):
             # the Run page, which embeds the instrument twin.
             self.show_page("Run")
 
+    # ------------------------------------------------------- track and tray
+
+    #: Click-to-move speeds, the Motor test page's presets (recovered LabVIEW ramps).
+    TRAY_SPEEDS: tuple[str, ...] = tuple(preset.label for preset in SPEEDS)
+
+    @property
+    def hardware_motion(self) -> bool:
+        """True when hardware is enabled: the app then never moves the track on its own."""
+        return self.config.hardware_enabled
+
+    @property
+    def track_busy(self) -> bool:
+        return self.engine.active or self.motion.active
+
+    def home_track(self) -> bool:
+        """Home the track; True when a simulated homing started.
+
+        Simulation: runs the homing routine (MOVE Home) on the simulated tray;
+        the twin shows it and the result is logged. With hardware enabled it
+        never moves: it opens the Motor test page's operator-confirmed Find
+        home and returns False.
+        """
+        if self.hardware_motion:
+            page = self.pages["Motor test"]
+            self.show_page("Motor test")
+            self._motor_tab(page, "Home and limits")
+            message = ("Homing moves the real track, so it is done on the Motor page: connect, tick Ready to move, "
+                       "then press Find home and confirm.")
+            self._motor_note(page, message)
+            self.log_event("Homing: use Find home on the Motor page (the app does not move the track on its own)")
+            return False
+        if self.track_busy:
+            self.log_event("Cannot home now: the track is busy", logging.WARNING)
+            return False
+        return self._start_motion("Homing", self._homing_actions())
+
+    def move_tray_to(self, target: TrayTarget, speed: str = "Normal") -> bool:
+        """Move the tray to a target; True when a simulated move started.
+
+        ``speed`` is one of TRAY_SPEEDS. Simulation: the simulated tray moves
+        there at that speed and the twin animates it. With hardware enabled it
+        never moves: it opens the Motor test page with the target position
+        and speed filled in for the operator to confirm, and returns False.
+        """
+        if not isinstance(target, TrayTarget):
+            raise TypeError("target must be a TrayTarget")
+        preset = next((p for p in SPEEDS if speed in (p.label, p.key)), None)
+        if preset is None:
+            raise ValueError(f"speed must be one of {', '.join(self.TRAY_SPEEDS)}")
+        geometry = self.config.track_geometry
+        position_cm = target.reference_cm(geometry)
+        steps_per_s = min(preset.max_speed, self.config.motor_test.max_speed)
+        velocity_cm_s = steps_per_s / geometry.steps_per_cm
+        if self.hardware_motion:
+            page = self.pages["Motor test"]
+            self.show_page("Motor test")
+            speed_choice = getattr(page, "speed_choice", None)
+            if speed_choice is not None:
+                speed_choice.set_value(preset.key)
+            if target.kind is TrayTargetKind.HOME:
+                self._motor_tab(page, "Home and limits")
+                message = "To bring the tray home, tick Ready to move, then press Find home and confirm."
+            else:
+                self._motor_tab(page, "Move")
+                goto = getattr(page, "goto_cm", None)
+                if goto is not None:
+                    goto.setValue(min(goto.maximum(), max(goto.minimum(), position_cm)))
+                message = (f"Go to position is set to {position_cm:.1f} cm ({target.label}) at "
+                           f"{preset.label.lower()} speed. Tick Ready to move, then press Go to position and confirm.")
+            self._motor_note(page, message)
+            self.log_event(f"Move to {target.label}: confirm it on the Motor page")
+            return False
+        if self.track_busy:
+            self.log_event("Cannot move the tray now: the track is busy", logging.WARNING)
+            return False
+        if target.kind is TrayTargetKind.HOME:
+            actions = self._homing_actions("go home", velocity_cm_s)
+        else:
+            parameters = {"reference_cm": position_cm, "velocity_cm_s": velocity_cm_s}
+            if target.kind is TrayTargetKind.HOLDER:
+                parameters["holder"] = target.holder
+            actions = (Action(ActionOpcode.MOVE, purpose=f"go to {target.label}", move_target=MoveTarget.MEASURE,
+                              parameters=parameters),)
+        return self._start_motion(f"Move to {target.label} ({preset.label.lower()})", actions)
+
+    def stop_tray_motion(self) -> None:
+        """Stop a simulated homing or click-to-move at once."""
+        if self.motion.active:
+            self.motion.abort()
+
+    def holder_track_positions_cm(self) -> tuple[float, ...]:
+        """Track position of the tray reference that puts each holder (1..count) under the SQUID.
+
+        Follows from the latest homing and the geometry: home switch, home
+        offset, tray offset, tray top, holder offset and holder spacing. These
+        are placeholders while ``config.track_geometry.holders_calibrated`` is
+        False (the LabVIEW VIs store no site values).
+        """
+        geometry = self.config.track_geometry
+        return tuple(geometry.reference_for_holder(n, StationKind.SQUID) for n in range(1, geometry.holder_count + 1))
+
+    def tray_homed_at(self) -> datetime | None:
+        """Local time of the latest completed homing (simulated or live), or None."""
+        homed_at = self.instrument_state.snapshot().homed_at
+        return datetime.fromtimestamp(homed_at).astimezone() if homed_at is not None else None
+
+    def set_tray_geometry(self, geometry: TrackGeometry, message: str = "Tray geometry saved") -> bool:
+        """Save new track/tray geometry to the config file and show it on the twin at once.
+
+        Refused (False) while a run or a simulated move is under way.
+        """
+        if not isinstance(geometry, TrackGeometry):
+            raise TypeError("geometry must be a TrackGeometry")
+        if self.track_busy:
+            self.log_event("Geometry not changed: wait for the track to stop", logging.WARNING)
+            return False
+        self.config = replace(self.config, track_geometry=geometry)
+        self.instrument_state.set_geometry(geometry)
+        load_stations = getattr(self.pages["Motor test"], "_load_stations", None)
+        if load_stations is not None:
+            load_stations()
+        self.changed(message)
+        return True
+
+    def _start_motion(self, job: str, actions: tuple[Action, ...]) -> bool:
+        self._motion_job = job
+        self.motion.start(actions)
+        self.log_event(f"{job} (simulated)")
+        self.refresh_all()
+        return True
+
+    def _on_motion_finished(self, state: str) -> None:
+        job, self._motion_job = self._motion_job, ""
+        if state == "Completed":
+            homed = self.tray_homed_at()
+            suffix = f"; home at {homed.strftime('%H:%M:%S')}" if homed and job == "Homing" else ""
+            self.log_event(f"{job} done (simulated){suffix}")
+        else:
+            self.log_event(f"{job} {state.lower()} (simulated)", logging.WARNING)
+        self.refresh_all()
+        if self._close_pending and not self.engine.active:
+            self.close()
+
+    @staticmethod
+    def _motor_tab(page, name: str) -> None:
+        tabs = getattr(page, "tabs", None)
+        if tabs is None:
+            return
+        for index in range(tabs.count()):
+            if tabs.tabText(index) == name:
+                tabs.setCurrentIndex(index)
+                return
+
+    @staticmethod
+    def _motor_note(page, message: str) -> None:
+        label = getattr(page, "result_label", None)
+        if label is not None:
+            label.setText(message)
+
     @staticmethod
     def _format_action(index: int, action: Action) -> str:
         details = [action.opcode.value]
         if action.sample_id: details.append(action.sample_id)
         if action.move_target: details.append(action.move_target.value)
+        if action.parameters.get("holder") is not None: details.append(f"holder {action.parameters['holder']}")
         if action.axis: details.append(action.axis.value)
         if action.daq_type: details.append(action.daq_type.value)
         if action.value is not None: details.append(str(action.value))
@@ -448,6 +684,11 @@ class MainWindow(QMainWindow):
         if commissioning.busy:
             QMessageBox.information(self, "Probe in progress", "Wait for the serial probe to finish before closing.")
             event.ignore(); return
+        if self.motion.active:
+            self._close_pending = True
+            self.motion.abort()
+            event.ignore()
+            return
         if self.engine.active:
             answer = QMessageBox.question(self, "Run active", "Abort the active simulation and close?")
             if answer != QMessageBox.StandardButton.Yes:
