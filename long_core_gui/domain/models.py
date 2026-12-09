@@ -276,6 +276,10 @@ class SampleMetadata:
     bedding_strike_deg: Optional[float] = None
     bedding_dip_deg: Optional[float] = None
     notes: Optional[str] = None
+    #: From the IRM database specimen record (get_specimens.vi), when imported.
+    mass_g: Optional[float] = None
+    length_cm: Optional[float] = None
+    owner: Optional[str] = None
 
     _FIELDS: ClassVar[set[str]] = {
         "sample_id",
@@ -288,17 +292,24 @@ class SampleMetadata:
         "bedding_strike_deg",
         "bedding_dip_deg",
         "notes",
+        "mass_g",
+        "length_cm",
+        "owner",
     }
+    #: Written only when set, so workspaces stay readable by earlier builds.
+    _OPTIONAL_KEYS: ClassVar[tuple[str, ...]] = ("mass_g", "length_cm", "owner")
 
     def __post_init__(self) -> None:
         errors: dict[str, str] = {}
         if not isinstance(self.sample_id, str) or not self.sample_id.strip():
             errors["sample_id"] = "is required"
-        for name in ("name", "site", "collection", "notes"):
+        for name in ("name", "site", "collection", "notes", "owner"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, str):
                 errors[name] = "must be text or null"
         _positive_optional(self.volume_cc, "volume_cc", errors)
+        _positive_optional(self.mass_g, "mass_g", errors)
+        _positive_optional(self.length_cm, "length_cm", errors)
         for name in (
             "azimuth_deg",
             "plunge_deg",
@@ -330,7 +341,11 @@ class SampleMetadata:
             raise DomainValidationError(errors)
 
     def to_dict(self) -> dict[str, Any]:
-        return {name: getattr(self, name) for name in self._FIELDS}
+        return {
+            name: getattr(self, name)
+            for name in self._FIELDS
+            if name not in self._OPTIONAL_KEYS or getattr(self, name) is not None
+        }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SampleMetadata":

@@ -19,6 +19,7 @@ from ..services.run_engine import RunEngine
 from ..services.storage import WorkspaceRepository
 from ..services.twin_feed import InstrumentStateStore
 from .data_page import DataPage
+from .database_page import DatabasePage
 from .icons import nav_icon
 from .theme import DARK_THEME, LIGHT_THEME, apply_theme, load_saved_theme, save_theme, style_token
 from .widgets import GlassCanvas, HeaderUpdateButton, set_dynamic_property
@@ -70,7 +71,7 @@ class MainWindow(QMainWindow):
     # Navigation: (section label, page keys). Keys are the page names used
     # everywhere (tests, show_page, --page); labels are what the rail shows.
     NAV_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("Measure", ("Overview", "Queue", "Run", "Twin", "Plots", "Run data")),
+        ("Measure", ("Overview", "Queue", "Run", "Twin", "Plots", "Run data", "Database")),
         ("Instrument", ("Instruments", "Commissioning", "Motor test", "Logs")),
     )
     NAV_LABELS = {"Overview": "Home", "Motor test": "Motor"}
@@ -95,10 +96,12 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.pages = {
             "Overview": OverviewPage(self), "Queue": QueuePage(self), "Run": RunPage(self),
-            "Twin": InstrumentTwinPage(self), "Plots": PlotsPage(self), "Run data": DataPage(self),
+            "Twin": InstrumentTwinPage(self), "Plots": PlotsPage(self), "Run data": DataPage(self), "Database": None,
             "Instruments": InstrumentsPage(self), "Commissioning": CommissioningPage(self), "Motor test": MotorTestPage(self),
             "Logs": LogsPage(self),
         }
+        # Built after the Queue page: new database steps use its Add a step form.
+        self.pages["Database"] = DatabasePage(self)
         self.nav_buttons: dict[str, QPushButton] = {}
         for index, (section, names) in enumerate(self.NAV_SECTIONS):
             if index:
@@ -282,7 +285,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.pages[name])
         for page_name, control in self.nav_buttons.items():
             control.setChecked(page_name == name)
-            if page_name != name and control.hasFocus():
+            if page_name != name and (control.hasFocus() or self.focusWidget() is control):
                 control.clearFocus()  # the old page's button would keep a focus outline
         refresh = getattr(self.pages[name], "refresh", None)
         if refresh: refresh()
@@ -409,11 +412,17 @@ class MainWindow(QMainWindow):
                 self.repository.save_run(self._run_record, self.results)
             except OSError as exc:
                 self.log_event(f"Could not save run record: {exc}", logging.ERROR)
+            finished_run = self._run_record["run_id"]
             self._run_record = None
+        else:
+            finished_run = None
         self.log_event(f"Run {state.lower()}")
         self._persist(); self.refresh_all()
         if self._close_pending:
             self.close()
+        elif finished_run and state == "Completed":
+            # Save Yes-No.vi: offer to log the results (only when connected and allowed).
+            self.pages["Database"].offer_after_run(finished_run)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         commissioning = self.pages["Commissioning"]
@@ -421,6 +430,9 @@ class MainWindow(QMainWindow):
             self.show_page("Commissioning")
             event.ignore()
             return
+        if self.pages["Database"].busy:
+            QMessageBox.information(self, "Database busy", "Wait for the database to finish before closing.")
+            event.ignore(); return
         motor_test = self.pages["Motor test"]
         if motor_test.busy:
             self.show_page("Motor test")
@@ -439,4 +451,5 @@ class MainWindow(QMainWindow):
             return
         commissioning.close_track()
         motor_test.disconnect_motor()
+        self.pages["Database"].disconnect_database()
         self._persist(); event.accept()
