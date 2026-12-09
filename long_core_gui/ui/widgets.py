@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QPointF, Qt
+import re
+
+from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QRadialGradient
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -266,9 +268,135 @@ def set_status_pill(pill: QLabel, text: str, state: str) -> None:
     set_dynamic_property(pill, "state", state)
 
 
+SORT_ROLE = int(Qt.ItemDataRole.UserRole) + 40
+_LEADING_NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _sort_key(item: QTableWidgetItem) -> tuple:
+    """Numbers sort by value and before text; blanks and dashes sort last."""
+    explicit = item.data(SORT_ROLE)
+    if explicit is not None:
+        if isinstance(explicit, (int, float)) and not isinstance(explicit, bool):
+            return (0, float(explicit), "")
+        return (1, 0.0, str(explicit).casefold())
+    text = item.text().strip()
+    if not text or text in {"—", "-"}:
+        return (2, 0.0, "")
+    match = _LEADING_NUMBER.match(text)
+    if match is not None:
+        try:
+            return (0, float(match.group()), text.casefold())
+        except ValueError:
+            pass
+    return (1, 0.0, text.casefold())
+
+
+class SortItem(QTableWidgetItem):
+    """A table cell that sorts numbers by value (``SORT_ROLE`` overrides the key)."""
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:  # noqa: D105 (Qt sort hook)
+        return _sort_key(self) < _sort_key(other)
+
+
+def table_item(text: str, *, sort_key: object = None, tooltip: str = "") -> SortItem:
+    item = SortItem(text)
+    if sort_key is not None:
+        item.setData(SORT_ROLE, sort_key)
+    if tooltip:
+        item.setToolTip(tooltip)
+    return item
+
+
+class TableFill:
+    """``with TableFill(table):`` pauses sorting while rows are written.
+
+    QTableWidget re-sorts after every ``setItem`` when sorting is on, which
+    scatters the cells of a row being filled across rows.
+    """
+
+    def __init__(self, table: QTableWidget) -> None:
+        self.table = table
+        self._sorting = False
+
+    def __enter__(self) -> QTableWidget:
+        self._sorting = self.table.isSortingEnabled()
+        self.table.setSortingEnabled(False)
+        return self.table
+
+    def __exit__(self, *_exc) -> None:
+        if self._sorting:
+            self.table.setSortingEnabled(True)
+
+
+def make_table_adjustable(
+    table: QTableWidget,
+    key: str,
+    settings=None,
+    *,
+    widths: dict[int, int] | None = None,
+    sortable: bool = False,
+    version: int = 1,
+) -> None:
+    """Let the operator resize, fit and (optionally) sort a table's columns.
+
+    Columns resize by dragging the header edges; double-clicking an edge fits
+    the column to its contents. Clicking a header sorts when ``sortable``
+    (numbers by value; see ``SortItem``). Widths and the sort column are kept
+    in ``settings`` under ``tables/<key>`` only when a settings store is given,
+    as ``DockArea`` does for layouts, so tests never touch saved state.
+    """
+    header = table.horizontalHeader()
+    header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+    header.setStretchLastSection(True)
+    header.setMinimumSectionSize(40)
+    header.setSectionsClickable(sortable)
+    header.setSectionsMovable(False)
+    table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+    table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+    table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    table.setWordWrap(False)
+    table.setTextElideMode(Qt.TextElideMode.ElideRight)
+    for column, width in (widths or {}).items():
+        header.resizeSection(column, width)
+    if sortable:
+        header.setSortIndicatorShown(True)
+        header.setSortIndicatorClearable(True)
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        table.setSortingEnabled(True)
+    # Fit on double-click of a header edge (QTableView does this for
+    # Interactive sections; connect it explicitly so it never depends on that).
+    header.sectionHandleDoubleClicked.connect(table.resizeColumnToContents)
+    table._default_header_state = header.saveState()  # type: ignore[attr-defined]
+    if settings is None:
+        return
+    store_key = f"tables/{key}/v{version}/header"
+    saved = settings.value(store_key)
+    if saved is not None:
+        try:
+            header.restoreState(saved)
+        except (TypeError, ValueError):
+            pass
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+
+    timer = QTimer(table)
+    timer.setSingleShot(True)
+    timer.setInterval(300)
+
+    def save() -> None:
+        if shiboken_is_valid(table) and shiboken_is_valid(settings):
+            settings.setValue(store_key, header.saveState())
+
+    timer.timeout.connect(save)
+    header.sectionResized.connect(lambda *_a: timer.start())
+    header.sortIndicatorChanged.connect(lambda *_a: timer.start())
+    table._header_save_timer = timer  # type: ignore[attr-defined]
+
+
 def mono_table_item(text: str, *, align_right: bool = False) -> QTableWidgetItem:
     """Create a read-only monospace table cell for numeric/tabular values."""
-    item = QTableWidgetItem(text)
+    item = SortItem(text)
     item.setFont(mono_font(9))
     alignment = Qt.AlignmentFlag.AlignVCenter | (
         Qt.AlignmentFlag.AlignRight if align_right else Qt.AlignmentFlag.AlignLeft
