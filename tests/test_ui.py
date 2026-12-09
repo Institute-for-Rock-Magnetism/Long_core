@@ -271,8 +271,8 @@ class DesktopWorkflowTests(unittest.TestCase):
             APP.processEvents()
 
     def test_sidebar_safety_card_and_mode_badge_distinguish_hardware_and_simulation(self):
-        self.assertEqual(self.window.mode_badge.text(), "SIMULATION ONLY")
-        self.assertIn("SIMULATION ONLY", self.window.safety_title.text())
+        self.assertEqual(self.window.mode_badge.text(), "Simulation only")
+        self.assertIn("Simulation only", self.window.safety_title.text())
         self.assertIn("closed", self.window.safety_copy.text().lower())
 
         hw_settings = QSettings(str(Path(self.temp.name) / "ui-hw.ini"), QSettings.Format.IniFormat)
@@ -283,9 +283,9 @@ class DesktopWorkflowTests(unittest.TestCase):
             settings=hw_settings,
         )
         try:
-            self.assertEqual(hw_window.mode_badge.text(), "HARDWARE PROBES ENABLED")
+            self.assertEqual(hw_window.mode_badge.text(), "Hardware probes enabled")
             self.assertEqual(hw_window.mode_badge.objectName(), "modeBadgeLive")
-            self.assertIn("PROBES ENABLED", hw_window.safety_title.text())
+            self.assertIn("probes enabled", hw_window.safety_title.text())
             self.assertIn("simulated", hw_window.safety_copy.text().lower())
         finally:
             hw_window.close()
