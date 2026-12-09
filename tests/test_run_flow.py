@@ -48,12 +48,16 @@ class RunFlowTests(unittest.TestCase):
         queue.positions.setText("0, 10")
         queue.add_step()
         self.window.show_page("Queue")
-        self.window.start_run()
+        self.assertTrue(queue.start_run_button.isEnabled())
+        queue.start_run_button.click()
         self.assertTrue(self.window.engine.active)
         self.assertIs(self.window.stack.currentWidget(), self.window.pages["Run"])
+        APP.processEvents()
+        self.assertFalse(queue.start_run_button.isEnabled())
 
     def test_nothing_to_run_stays_put(self):
         self.window.show_page("Queue")
+        self.assertFalse(self.window.pages["Queue"].start_run_button.isEnabled())
         self.window.start_run()
         self.assertFalse(self.window.engine.active)
         self.assertIs(self.window.stack.currentWidget(), self.window.pages["Queue"])

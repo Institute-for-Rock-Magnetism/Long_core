@@ -41,7 +41,6 @@ from .database_session import (
 )
 from .dock_layout import LAYOUT_VERSION, DockArea, settings_for
 from .icons import small_icon
-from .plot_widget import MeasurementPlots
 from .recipe_dialog import RecipeDialog
 from .theme import palette_for, style_token
 from .twin.compact import RunTwinPanel
@@ -420,6 +419,12 @@ class QueuePage(QWidget):
             dock.toggleViewAction().triggered.connect(self._mark_custom_layout)
 
         self.panels_button = panels_button(self.dock_area)
+        # The queue is set up here, so the run starts here too; the window then
+        # switches to the Run page to watch it live.
+        self.start_run_button = button(
+            "Start run", "primary", tooltip="Start the queue in simulation and watch it live on the Run page",
+        )
+        self.start_run_button.clicked.connect(self.window.start_run)
         for control in (
             self.db_source,
             self.user_label,
@@ -428,6 +433,7 @@ class QueuePage(QWidget):
             self.connect_button,
             self.database_settings_button,
             self.panels_button,
+            self.start_run_button,
         ):
             self.header.add_action(control)
 
@@ -1237,6 +1243,8 @@ class QueuePage(QWidget):
         self._toolbar_buttons["Fill from database"].setEnabled(
             bool(self.session.specimens) and has_steps and not running and not self.session.busy
         )
+        self.start_run_button.setEnabled(has_steps and not running)
+        self.start_run_button.setText("Run in progress" if running else "Start run")
 
     def add_step(self) -> None:
         if self.window.engine.active:
@@ -1841,70 +1849,6 @@ class RunPage(QWidget):
             else:
                 self._set_counts(self._active_action_index, total)
                 set_status_pill(self.mode_pill, "Simulated", "simulated")
-
-
-class PlotsPage(QWidget):
-    PLOT_LIMIT = 400
-
-    def __init__(self, window: "MainWindow") -> None:
-        super().__init__()
-        self.window = window
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(10)
-        self.header = PageHeader("Plots", "Sample readings. XYZ and intensity in a.u.; inclination and declination in degrees.")
-        self.header.subtitle.setToolTip("a.u. = arbitrary units")
-        self.instrument = QComboBox()
-        self.instrument.addItems(["SQUID", "MS"])
-        self.instrument.setToolTip("Instrument whose readings are plotted")
-        self.sample_filter = QComboBox()
-        self.sample_filter.addItem("All samples", None)
-        self.sample_filter.setMinimumWidth(140)
-        self.header.add_action(_field_label("Instrument"))
-        self.header.add_action(self.instrument)
-        self.header.actions.addSpacing(6)
-        self.header.add_action(_field_label("Sample"))
-        self.header.add_action(self.sample_filter)
-        self.status_pill = self.header.add_chip(status_pill("No data", "none"))
-        self.count_label = self.header.add_chip(chip("0 sample readings"))
-        self.count_label.setToolTip(f"The plots show at most the latest {self.PLOT_LIMIT} sample readings.")
-        root.addWidget(self.header)
-
-        self.plots = MeasurementPlots()
-        root.addWidget(self.plots, 1)
-
-        self.instrument.currentIndexChanged.connect(self.filter_records)
-        self.sample_filter.currentIndexChanged.connect(self.filter_records)
-        self.setTabOrder(self.instrument, self.sample_filter)
-
-    def refresh(self) -> None:
-        current = self.sample_filter.currentData()
-        self.sample_filter.blockSignals(True)
-        self.sample_filter.clear()
-        self.sample_filter.addItem("All samples", None)
-        for sample in sorted({str(r.get("sample_id", "")) for r in self.window.results}):
-            self.sample_filter.addItem(sample, sample)
-        self.sample_filter.setCurrentIndex(max(0, self.sample_filter.findData(current)))
-        self.sample_filter.blockSignals(False)
-        self.filter_records()
-
-    def filter_records(self, *args) -> None:
-        sample = self.sample_filter.currentData()
-        filtered = [
-            r for r in self.window.results
-            if r.get("instrument") == self.instrument.currentText()
-            and (sample is None or r.get("sample_id") == sample)
-        ]
-        self.plots.set_records(filtered)
-        plotted = len(self.plots.records)
-        text = _plural(plotted, "sample reading")
-        if plotted >= self.PLOT_LIMIT:
-            text = f"Latest {self.PLOT_LIMIT} sample readings"
-        set_chip(self.count_label, text)
-        if plotted > 0:
-            set_status_pill(self.status_pill, "Simulated", "simulated")
-        else:
-            set_status_pill(self.status_pill, "No data", "none")
 
 
 class InstrumentsPage(QWidget):
