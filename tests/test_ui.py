@@ -64,15 +64,15 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.window.start_run()
         self.assertFalse(self.window.pages["Queue"].isEnabled())
         pump_until(lambda: not self.window.engine.active)
-        # Discrete samples are measured once, at their cup centre.
-        self.assertEqual(len(self.window.results), 4)
-        self.assertEqual(len(self.repo.list_runs()[0]["results"]), 4)
+        # A tray run reads the background, then each cup once at its centre.
+        self.assertEqual([r["daq_type"] for r in self.window.results], ["Background", "Sample"])
+        self.assertEqual(len(self.repo.list_runs()[0]["results"]), 2)
         self.assertEqual(self.repo.list_runs()[0]["state"], "Completed")
         self.assertEqual(run.progress.value(), 100)
         self.assertTrue(self.window.pages["Queue"].isEnabled())
         data = self.window.pages["Run data"]
         data.run.setCurrentIndex(1)
-        self.assertEqual(data.table.rowCount(), 4)
+        self.assertEqual(data.table.rowCount(), 2)
         output = Path(self.temp.name)/"export.csv"
         self.repo.export_results(output, data.records)
         self.assertIn("CORE-01", output.read_text())
