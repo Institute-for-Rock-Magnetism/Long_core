@@ -201,7 +201,9 @@ def test_confirmed_update_stages_helper_under_modal(
         watchdog.timeout.connect(lambda: APP.exit(1))
         watchdog.start(4000)
         try:
-            assert APP.exec() == 0, "The install did not let Qt quit"
+            code = APP.exec()
+            assert code == 0, "The install did not let Qt quit; visible windows: " + repr(
+                [(type(w).__name__, w.windowTitle()) for w in APP.topLevelWidgets() if w.isVisible()])
         finally:
             watchdog.stop()
     assert dialogs == [(True, True, Qt.WindowModality.ApplicationModal, [])]
