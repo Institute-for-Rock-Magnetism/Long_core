@@ -2022,6 +2022,13 @@ class RunPage(QWidget):
         self.homing.currentTextChanged.connect(self.set_homing)
         self.start = button("Start simulation", "primary")
         self.start.clicked.connect(window.start_run)
+        # Shown only with hardware access; the next dialog lists every move for one confirmation.
+        self.start_hardware = button(
+            "Run on instrument", "dangerOutline",
+            tooltip="Run the queue on the magnetometer. You confirm every track target and speed once, at the instrument.",
+        )
+        self.start_hardware.clicked.connect(window.start_hardware_run)
+        self.start_hardware.setVisible(window.config.hardware_enabled)
         self.pause = button("Pause", "secondary")
         self.pause.clicked.connect(window.toggle_pause)
         self.abort = button("Abort", "dangerOutline", tooltip="Stop at the next safe action boundary (asks first)")
@@ -2029,7 +2036,7 @@ class RunPage(QWidget):
         self.header.add_action(_field_label("Homing"))
         self.header.add_action(self.homing)
         self.header.actions.addSpacing(8)
-        for control in (self.start, self.pause, self.abort):
+        for control in (self.start, self.start_hardware, self.pause, self.abort):
             self.header.add_action(control)
         root.addWidget(self.header)
 
@@ -2109,7 +2116,7 @@ class RunPage(QWidget):
         self.split.setSizes([310, 200])
         root.addWidget(self.split, 1)
 
-        tab_chain = [self.homing, self.start, self.pause, self.abort, self.twin.full_view, self.actions]
+        tab_chain = [self.homing, self.start, self.start_hardware, self.pause, self.abort, self.twin.full_view, self.actions]
         for first, second in zip(tab_chain, tab_chain[1:]):
             self.setTabOrder(first, second)
 
@@ -2206,7 +2213,9 @@ class RunPage(QWidget):
         self.homing.setEnabled(not self.window.engine.active)
         self.preview()
         self.start.setEnabled(bool(self.window.queue_steps) and not self.window.engine.active and self.window.config.simulation_mode)
-        self.pause.setEnabled(self.window.engine.state in {"Running", "Paused"})
+        self.start_hardware.setVisible(self.window.config.hardware_enabled)
+        self.start_hardware.setEnabled(bool(self.window.queue_steps) and not self.window.engine.active)
+        self.pause.setEnabled(self.window.engine.state in {"Running", "Paused"} and self.window.engine.can_pause)
         self.abort.setEnabled(self.window.engine.active)
 
         state = self.window.engine.state

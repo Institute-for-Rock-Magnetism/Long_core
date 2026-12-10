@@ -331,6 +331,16 @@ class HomePage(QWidget):
         row.addWidget(_field("# DAQs to average", self.daqs))
         for box in (self.drift_corrected, self.tray_corrected, self.strip_ends):
             row.addWidget(box, 0, Qt.AlignmentFlag.AlignBottom)
+        # SQUID reading sign: the two sources disagree, so a hardware run waits for the operator's choice.
+        self.reading_sign = QComboBox()
+        self.reading_sign.addItem("Not set", 0)
+        self.reading_sign.addItem("+1 (SQUID DAQ.vi)", 1)
+        self.reading_sign.addItem("-1 (live probe note)", -1)
+        self.reading_sign.setToolTip(
+            "Sign of counter + analog for runs on the instrument. The recovered SQUID DAQ.vi gives +1, the "
+            "2026-12-08 probe note gives -(data + count). Settle it on a sample of known direction; runs on the "
+            "instrument are refused until it is set.")
+        row.addWidget(_field("SQUID reading sign", self.reading_sign))
         row.addStretch(1)
         self.tray_scan_button = button(
             "Scan empty tray", "secondary",
@@ -347,6 +357,7 @@ class HomePage(QWidget):
         self.daqs.valueChanged.connect(self._on_measurement_changed)
         for box in (self.drift_corrected, self.tray_corrected, self.strip_ends):
             box.toggled.connect(self._on_measurement_changed)
+        self.reading_sign.currentIndexChanged.connect(self._on_reading_sign_changed)
         self._load_measurement()
         return panel
 
@@ -358,6 +369,7 @@ class HomePage(QWidget):
             self.drift_corrected.setChecked(settings.drift_corrected)
             self.tray_corrected.setChecked(settings.tray_corrected)
             self.strip_ends.setChecked(settings.strip_leader_trailer)
+            self.reading_sign.setCurrentIndex(self.reading_sign.findData(self.window.config.squid_run.reading_sign))
         finally:
             self._loading_measurement = False
 
@@ -373,20 +385,34 @@ class HomePage(QWidget):
         self.window.set_measurement_settings(self.measurement_settings())
         self._refresh_tray_scan()
 
+    def _on_reading_sign_changed(self, *_args) -> None:
+        if getattr(self, "_loading_measurement", False):
+            return
+        self.window.set_squid_reading_sign(int(self.reading_sign.currentData()))
+
     def scan_empty_tray(self) -> bool:
         tray = self.window.config.active_tray
-        answer = QMessageBox.question(
-            self, "Scan the empty tray",
-            f"Scan the {tray} with nothing on it?\n\nLabVIEW: \"Clean tray and then click GO\". AF-clean the "
-            "tray first, put it on the track empty, then continue. The scan replaces this tray's previous scan.",
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return False
-        return self.window.start_tray_scan()
+        text = (f"Scan the {tray} with nothing on it?\n\nLabVIEW: \"Clean tray and then click GO\". AF-clean the "
+                "tray first, put it on the track empty, then continue. The scan replaces this tray's previous scan.")
+        if not self.window.config.hardware_enabled:
+            answer = QMessageBox.question(self, "Scan the empty tray", text)
+            return answer == QMessageBox.StandardButton.Yes and self.window.start_tray_scan()
+        box = QMessageBox(QMessageBox.Icon.Question, "Scan the empty tray", text, parent=self)
+        on_instrument = box.addButton("Scan on the instrument", QMessageBox.ButtonRole.AcceptRole)
+        simulate = box.addButton("Simulate", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is on_instrument:
+            # The motion list is confirmed once in the next dialog, at the instrument.
+            return self.window.start_tray_scan(on_instrument=True)
+        if box.clickedButton() is simulate:
+            return self.window.start_tray_scan()
+        return False
 
     def _refresh_tray_scan(self) -> None:
         busy = self.window.engine.active or self.window.motion.active
-        for widget in (self.daqs, self.drift_corrected, self.tray_corrected, self.strip_ends, self.tray_scan_button):
+        for widget in (self.daqs, self.drift_corrected, self.tray_corrected, self.strip_ends, self.reading_sign,
+                       self.tray_scan_button):
             widget.setEnabled(not busy)
         tray = self.window.config.active_tray
         scan = self.window.tray_scan()

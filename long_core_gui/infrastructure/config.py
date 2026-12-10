@@ -306,6 +306,61 @@ class InstrumentConfig:
         return cls(version=version, profiles=profiles)
 
 
+#: SQUID Configuration of the site (reconstructions/sample_handler/SITE_SETUP_VALUES.md,
+#: "Calibration X / Y / Z (current)": DFDS of Set Up SQUID Configuration.vi and
+#: SQUID Subsystem.ctl, the same values the instrument PC used in 2026).
+SITE_SQUID_CALIBRATION = (8.21e-5, 8.34e-5, 4.32e-5)
+SQUID_RANGE_NAMES = ("1x range", "10x range", "100x range", "Extended range")
+
+
+@dataclass(frozen=True, slots=True)
+class SquidRunSettings:
+    """SQUID calibration for hardware runs (Set Up SQUID Configuration.vi).
+
+    ``reading_sign`` is the sign of ``counter + analog``. The recovered SQUID
+    DAQ.vi gives +1; the live probe note in AGENTS.md gives -(data + count).
+    It starts at 0, not set, and hardware runs are refused until the operator
+    settles it on a known sample.
+    """
+
+    x_cal: float = SITE_SQUID_CALIBRATION[0]
+    y_cal: float = SITE_SQUID_CALIBRATION[1]
+    z_cal: float = SITE_SQUID_CALIBRATION[2]
+    reading_sign: int = 0
+    x_range: str = "1x range"
+    y_range: str = "1x range"
+    z_range: str = "1x range"
+
+    def __post_init__(self) -> None:
+        for name in ("x_cal", "y_cal", "z_cal"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value == 0:
+                raise ConfigValidationError(f"SQUID {name} must be a finite, nonzero number")
+        if type(self.reading_sign) is not int or self.reading_sign not in (-1, 0, 1):
+            raise ConfigValidationError("SQUID reading_sign must be -1, +1, or 0 (not set)")
+        for name in ("x_range", "y_range", "z_range"):
+            if getattr(self, name) not in SQUID_RANGE_NAMES:
+                raise ConfigValidationError(f"SQUID {name} must be one of {', '.join(SQUID_RANGE_NAMES)}")
+
+    def missing(self) -> tuple[str, ...]:
+        """What still blocks a hardware run."""
+        if self.reading_sign == 0:
+            return ("the SQUID reading sign (+1 or -1): settle it on a known sample",)
+        return ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in type(self).__dataclass_fields__}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SquidRunSettings":
+        if not isinstance(data, Mapping):
+            raise ConfigValidationError("squid_run must be an object")
+        unknown = set(data) - set(cls.__dataclass_fields__)
+        if unknown:
+            raise ConfigValidationError(f"unknown squid_run fields: {sorted(unknown)}")
+        return cls(**data)
+
+
 @dataclass(frozen=True, slots=True)
 class ApplicationConfig:
     """Top-level application configuration with conservative hardware defaults."""
@@ -336,6 +391,7 @@ class ApplicationConfig:
     # LabVIEW Measurement Parameters switches (# DAQs, Drift/Tray Corrected,
     # strip leader/trailer); domain/measurement.py.
     measurement: MeasurementSettings = field(default_factory=MeasurementSettings)
+    squid_run: SquidRunSettings = field(default_factory=SquidRunSettings)
 
     def __post_init__(self) -> None:
         if self.version != APPLICATION_CONFIG_VERSION:
@@ -375,6 +431,8 @@ class ApplicationConfig:
             raise ConfigValidationError("irm_database must be IrmDatabaseSettings")
         if not isinstance(self.measurement, MeasurementSettings):
             raise ConfigValidationError("measurement must be MeasurementSettings")
+        if not isinstance(self.squid_run, SquidRunSettings):
+            raise ConfigValidationError("squid_run must be SquidRunSettings")
         if any(not isinstance(tray, TrayProfile) for tray in self.trays):
             raise ConfigValidationError("trays must be TrayProfile values")
         try:
@@ -417,6 +475,8 @@ class ApplicationConfig:
             del values["irm_database"]
         if self.measurement == MeasurementSettings():
             del values["measurement"]
+        if self.squid_run == SquidRunSettings():
+            del values["squid_run"]
         return values
 
     def _to_dict(self) -> dict[str, Any]:
@@ -446,6 +506,7 @@ class ApplicationConfig:
             "trays": [tray.to_dict() for tray in self.trays],
             "active_tray": self.active_tray,
             "measurement": self.measurement.to_dict(),
+            "squid_run": self.squid_run.to_dict(),
         }
 
     @classmethod
@@ -476,6 +537,8 @@ class ApplicationConfig:
                     values["measurement"] = MeasurementSettings.from_dict(values["measurement"])
                 except ValueError as exc:
                     raise ConfigValidationError(f"invalid measurement settings: {exc}") from exc
+            if "squid_run" in values:
+                values["squid_run"] = SquidRunSettings.from_dict(values["squid_run"])
             if "trays" in values:
                 try:
                     values["trays"] = tuple(TrayProfile.from_dict(tray) for tray in values["trays"])

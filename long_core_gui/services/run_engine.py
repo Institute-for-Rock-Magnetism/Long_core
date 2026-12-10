@@ -279,7 +279,6 @@ def _averaged_record(action: Action, sequence: int, point, vectors, elapsed_s: f
     columns = list(zip(*vectors))
     x, y, z = (fmean(column) for column in columns)
     stds = [pstdev(column) if len(column) > 1 else 0.0 for column in columns]
-    vector = vector_properties(x, y, z)
     position = None if point is None else float(point["position_cm"])
     holder = None if point is None else point.get("holder")
     record: dict[str, object] = dict(
@@ -290,11 +289,21 @@ def _averaged_record(action: Action, sequence: int, point, vectors, elapsed_s: f
         position_cm=position, holder=holder, n_averaged=len(vectors),
         x=x, y=y, z=z, x_std=stds[0], y_std=stds[1], z_std=stds[2], elapsed_s=elapsed_s,
         source="simulated", instrument="SQUID",
-        # Earlier record keys, still read by the Data and Results pages.
-        intensity=vector.intensity, inclination=vector.inclination_deg, declination=vector.declination_deg,
-        sequence=sequence, position_mm=None if position is None else round(position * 10.0, 6), reading=len(vectors),
     )
-    metadata = params.get("sample_metadata")
+    return add_display_fields(record, sequence, params.get("sample_metadata"))
+
+
+def add_display_fields(record: dict[str, object], sequence: int, metadata=None) -> dict[str, object]:
+    """Earlier record keys, still read by the Data and Results pages (simulated and hardware runs)."""
+    x, y, z = float(record["x"]), float(record["y"]), float(record["z"])
+    vector = vector_properties(x, y, z)
+    position = record.get("position_cm")
+    record.update(
+        intensity=vector.intensity, inclination=vector.inclination_deg, declination=vector.declination_deg,
+        sequence=sequence, position_mm=None if position is None else round(float(position) * 10.0, 6),
+        reading=record.get("n_averaged"),
+    )
+    record.setdefault("instrument", "SQUID")
     if metadata:
         coordinates = calculate_coordinate_results(VectorMeasurementResult(x, y, z), SampleMetadata.from_dict(metadata))
         for name in ("geographic", "tilt_corrected"):
@@ -341,9 +350,23 @@ class RunEngine(QObject):
         if not actions:
             raise ValueError("action plan is empty")
         self.run_id = uuid4().hex
+        worker = _RunWorker(actions, self.run_id, self._state_store, self._simulation_speed)
+        self._launch(worker, len(actions), Provenance.SIMULATED, "Executing simulated action plan")
+
+    def start_worker(self, worker: QObject, run_id: str, total: int, detail: str) -> None:
+        """Run another worker (the hardware run) with the same signals, thread and cleanup.
+
+        The worker needs the _RunWorker signals, a ``run`` slot that ends by
+        emitting ``finished(state)``, and ``pause``, ``resume`` and ``abort``.
+        """
+        if self.active:
+            raise RuntimeError("a run is already active")
+        self.run_id = run_id
+        self._launch(worker, total, Provenance.LIVE, detail)
+
+    def _launch(self, worker: QObject, total: int, provenance: Provenance, detail: str) -> None:
         self._terminal_state = "Failed"
         thread = QThread(self)
-        worker = _RunWorker(actions, self.run_id, self._state_store, self._simulation_speed)
         self._thread, self._worker = thread, worker
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -351,6 +374,9 @@ class RunEngine(QObject):
         worker.measurement_ready.connect(self.measurement_ready)
         worker.progress_changed.connect(self.progress_changed)
         worker.checkpoint.connect(self.checkpoint)
+        # The simulated worker never emits this; the hardware worker reports the
+        # operator pauses (User's Pause.vi) through it.
+        worker.state_changed.connect(self._set_state)
         worker.failed.connect(self.failed)
         worker.finished.connect(self._record_completion)
         worker.finished.connect(thread.quit, Qt.ConnectionType.DirectConnection)
@@ -361,25 +387,30 @@ class RunEngine(QObject):
         thread.finished.connect(thread.deleteLater)
         if self._state_store is not None:
             self._state_store.publish_queue(QueueProgress(
-                run_state="Running", action_total=len(actions), provenance=Provenance.SIMULATED,
+                run_state="Running", action_total=total, provenance=provenance,
             ))
-        self._set_state("Running", "Executing simulated action plan")
+        self._set_state("Running", detail)
         thread.start()
 
+    @property
+    def can_pause(self) -> bool:
+        return getattr(self._worker, "can_pause", True)
+
     def pause(self) -> None:
-        if self.state == "Running" and self._worker:
+        if self.state == "Running" and self._worker and self.can_pause:
             self._worker.pause()
             self._set_state("Paused", "Run paused by operator")
 
     def resume(self) -> None:
-        if self.state == "Paused" and self._worker:
+        if self.state == "Paused" and self._worker and self.can_pause:
             self._worker.resume()
             self._set_state("Running", "Run resumed")
 
     def abort(self) -> None:
         if self.active and self._worker:
             self._worker.abort()
-            self._set_state("Stopping", "Stopping simulation at the next action boundary")
+            self._set_state("Stopping", getattr(
+                self._worker, "abort_detail", "Stopping simulation at the next action boundary"))
 
     @Slot(str, str)
     def _set_state(self, state: str, message: str) -> None:

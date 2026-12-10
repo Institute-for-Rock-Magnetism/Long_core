@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
+from uuid import uuid4
 import logging
 from pathlib import Path
 
@@ -23,6 +25,9 @@ from ..domain.travel import check_run_travel
 from ..domain.twin import StationKind, TrackGeometry
 from ..infrastructure import ApplicationConfig
 from ..services.run_engine import RunEngine
+from ..services import hardware_run as hw
+from ..services.hardware_engine import HardwareRunWorker, OperatorRequest
+from .hardware_run_dialogs import OfflinePauseDialog, RunConfirmationDialog, TreatmentConfirmationDialog
 from ..services.storage import WorkspaceRepository
 from ..services.twin_feed import InstrumentStateStore
 from .data_page import DataPage
@@ -406,6 +411,14 @@ class MainWindow(QMainWindow):
             f"strip leader/trailer {'on' if settings.strip_leader_trailer else 'off'}"
         )
 
+    def set_squid_reading_sign(self, sign: int) -> None:
+        """The operator's choice of SQUID reading sign for runs on the instrument (+1, -1, or 0 not set)."""
+        if sign == self.config.squid_run.reading_sign:
+            return
+        self.config = replace(self.config, squid_run=replace(self.config.squid_run, reading_sign=sign))
+        self._persist()
+        self.log_event(f"SQUID reading sign for instrument runs: {'not set' if sign == 0 else f'{sign:+d}'}")
+
     def tray_scan(self):
         """The latest empty-tray scan of the active tray, or None (LabVIEW NRM Tray #n)."""
         library = getattr(self, "_tray_scans", None)
@@ -482,6 +495,188 @@ class MainWindow(QMainWindow):
             # Wherever the run was started (Queue or Run page), watch it live on
             # the Run page, which embeds the instrument twin.
             self.show_page("Run")
+
+    # ------------------------------------------------------- hardware runs
+
+    def _open_run_transport(self, subsystem):
+        """Open one serial port for a hardware run (tests replace this; they never open a COM port)."""
+        from ..infrastructure.serial_transport import PySerialTransport
+        transport = PySerialTransport(self.config.instruments.profile(subsystem))
+        transport.open()
+        return transport
+
+    def _port_holders(self) -> tuple[str, ...]:
+        """Pages that hold a port the run needs; one session per port."""
+        holders = []
+        motor = self.pages.get("Motor test")
+        if getattr(motor, "is_open", False):
+            holders.append("the Motor test page has the track connected")
+        commissioning = self.pages.get("Commissioning")
+        if getattr(commissioning, "_track", None) is not None and commissioning._track.transport.is_open:
+            holders.append("the Commissioning page has a track session open")
+        if getattr(commissioning, "busy", False):
+            holders.append("the Commissioning page is probing a port")
+        return tuple(holders)
+
+    def hardware_start_blockers(self, steps: tuple[QueueStep, ...] | None = None) -> tuple[str, ...]:
+        """Everything that stops a run on the instrument before any port is opened."""
+        from ..infrastructure.config import Subsystem, TRACK_PORT
+        problems = list(self.hardware_run_blockers(steps))
+        problems += list(self.config.squid_run.missing())
+        if not self.config.hardware_enabled:
+            problems.insert(0, "hardware access is locked (start the app with LONG_CORE_HARDWARE=1)")
+        track = self.config.instruments.profile(Subsystem.TRACK)
+        squid = self.config.instruments.profile(Subsystem.SQUID)
+        if (track.port or "").upper() != TRACK_PORT:
+            problems.append(f"the Track motor must be on {TRACK_PORT} (Commissioning page)")
+        if not squid.port or squid.port.upper() == TRACK_PORT:
+            problems.append(f"the SQUID needs its own port, not {TRACK_PORT} (Commissioning page)")
+        problems += list(self._port_holders())
+        return tuple(problems)
+
+    def start_hardware_run(self) -> bool:
+        """Run the queue on the instrument after the operator confirms its motion once."""
+        if not self.queue_steps or self.engine.active:
+            return False
+        if self.motion.active:
+            QMessageBox.information(self, "Track moving", "Wait for the track to stop before starting a run.")
+            return False
+        run_page: RunPage = self.pages["Run"]
+        self.homing = HomingPolicy(run_page.homing.currentText())
+        steps = self.run_steps()
+        try:
+            actions = self.build_run_actions()
+        except Exception as exc:
+            QMessageBox.warning(self, "Cannot build run", str(exc))
+            return False
+        record = {"kind": "sample", "plan": QueuePlan(steps, self.homing).to_dict()}
+        if is_tray_run(steps):
+            record["tray"] = self.config.tray.to_dict()
+        run_steps = {step.sample.sample_id: (number, step) for number, step in enumerate(steps, start=1)}
+        tray_scan = self.tray_scan() if self.config.measurement.tray_corrected else None
+        if tray_scan is not None and tray_scan.source != "hardware":
+            QMessageBox.warning(
+                self, "Tray scan is simulated",
+                f"Tray corrected is on, but the {self.config.active_tray}'s only scan is simulated. Scan the empty "
+                "tray on the instrument first, or turn Tray corrected off.",
+            )
+            return False
+        return self._launch_hardware(actions, record, steps, run_steps, tray_scan)
+
+    def _launch_hardware(self, actions, record, steps, run_steps, tray_scan) -> bool:
+        from ..infrastructure.config import Subsystem
+        from ..infrastructure.protocols import SquidRange
+        from ..infrastructure.serial_transport import RunAuthorization, TrackCommandDenied
+        from ..infrastructure.protocols import Axis as SquidAxis
+        from ..services.track import TrackController
+
+        blockers = self.hardware_start_blockers(steps)
+        if blockers:
+            QMessageBox.warning(self, "Cannot run on the instrument",
+                                "Fix these first:\n- " + "\n- ".join(blockers))
+            return False
+        squid_settings = self.config.squid_run
+        try:
+            calibration = hw.SquidRunCalibration(
+                squid_settings.x_cal, squid_settings.y_cal, squid_settings.z_cal,
+                ranges={SquidAxis.X: SquidRange(squid_settings.x_range), SquidAxis.Y: SquidRange(squid_settings.y_range),
+                        SquidAxis.Z: SquidRange(squid_settings.z_range)},
+                reading_sign=squid_settings.reading_sign,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "SQUID calibration", str(exc))
+            return False
+        opened = []
+
+        def close_ports() -> None:
+            for transport in opened:
+                try:
+                    transport.close()
+                except Exception as exc:  # runs on the run thread: log only, no GUI
+                    if self.logger is not None:
+                        self.logger.warning("Closing a run port failed: %s", exc)
+
+        try:
+            # Opening a port sends nothing; every frame after this is checked.
+            track_transport = self._open_run_transport(Subsystem.TRACK)
+            opened.append(track_transport)
+            squid_transport = self._open_run_transport(Subsystem.SQUID)
+            opened.append(squid_transport)
+            controller = TrackController(track_transport, self.config.track_commissioning)
+            run_id = uuid4().hex
+            # The AF/ARM ports are not commissioned yet, so a run with an inline
+            # treatment is refused here (treatment_driver=None).
+            plan = hw.prepare_hardware_run(actions, self.config.track_geometry, controller, run_id=run_id)
+        except Exception as exc:
+            close_ports()
+            QMessageBox.warning(self, "Cannot run on the instrument", str(exc))
+            return False
+        notes = (f"SQUID calibration {calibration.x:g} / {calibration.y:g} / {calibration.z:g}, "
+                 f"reading sign {calibration.reading_sign:+d}.",)
+        dialog = RunConfirmationDialog(plan.motion, self, getattr(self, "_last_operator", ""), notes)
+        if dialog.exec() != RunConfirmationDialog.DialogCode.Accepted:
+            close_ports()
+            self.log_event("Run on the instrument cancelled at the confirmation")
+            return False
+        operator = dialog.operator_name()
+        try:
+            confirmation = plan.motion.confirm(
+                operator=operator, displayed_digest=dialog.displayed_digest, at_instrument=dialog.tick.isChecked(),
+            )
+            authorization = RunAuthorization(track_transport, confirmation)
+            factory = partial(hw.HardwareRunExecutor, plan, authorization, controller, squid_transport, calibration)
+            worker = HardwareRunWorker(factory, len(actions), on_close=close_ports)
+        except (TrackCommandDenied, ValueError, hw.HardwareRunError) as exc:
+            close_ports()
+            QMessageBox.warning(self, "Cannot run on the instrument", str(exc))
+            return False
+        self._last_operator = operator
+        worker.operator_request.connect(self._on_operator_request)
+        self._hardware_worker = worker
+        run_page: RunPage = self.pages["Run"]
+        run_page.actions.setPlainText("\n".join(self._format_action(i, a) for i, a in enumerate(actions, 1)))
+        run_page.progress.setValue(0)
+        self._run_steps = run_steps
+        self._run_tray_scan = tray_scan
+        self.engine.start_worker(worker, run_id, len(actions), f"Running on the instrument ({operator})")
+        self._run_record = {
+            "run_id": run_id, "state": "Running", "started_at": datetime.now().astimezone().isoformat(),
+            "actions": len(actions), "mode": "hardware", "operator": operator, "motion_digest": plan.motion.digest,
+            "measurement": self.config.measurement.to_dict(), "squid_run": squid_settings.to_dict(), **record,
+        }
+        self.log_event(f"Run {run_id[:8]} on the instrument, confirmed by {operator}: {len(actions)} actions, "
+                       f"{len(plan.motion.targets)} track targets")
+        try:
+            self.repository.save_run(self._run_record, self.results)
+        except OSError as exc:
+            self.log_event(f"Cannot create run record: {exc}", logging.ERROR)
+            self.engine.abort()
+        self.refresh_all()
+        self.show_page("Run")
+        return True
+
+    def _on_operator_request(self, request: OperatorRequest) -> None:
+        """A paused or treatment step of a hardware run waits here for the operator."""
+        if request.answered:
+            return
+        if request.kind == "pause":
+            dialog = OfflinePauseDialog(request.payload, self)
+            if dialog.exec() == OfflinePauseDialog.DialogCode.Accepted:
+                resume = dialog.resume_value()
+                self.log_event(f"Run resumed after {resume.offline_treatment}: {resume.comment}")
+                request.reply(resume)
+            else:
+                request.reply(None)
+        elif request.kind == "treatment":
+            dialog = TreatmentConfirmationDialog(request.payload, self, getattr(self, "_last_operator", ""))
+            if dialog.exec() == TreatmentConfirmationDialog.DialogCode.Accepted:
+                consent = dialog.consent()
+                self.log_event(f"Treatment confirmed by {consent.operator}")
+                request.reply(consent)
+            else:
+                request.reply(None)
+        else:
+            request.reply(None)
 
     # ------------------------------------------------------- track and tray
 
@@ -694,7 +889,10 @@ class MainWindow(QMainWindow):
         elif self.engine.state == "Paused": self.engine.resume()
 
     def abort_run(self) -> None:
-        if self.engine.active and QMessageBox.question(self, "Abort run", "Stop at the next safe action boundary?") == QMessageBox.StandardButton.Yes:
+        hardware = self.engine.active and not self.engine.can_pause
+        question = ("Stop the run on the instrument now? The track stops at once and the coils are switched off."
+                    if hardware else "Stop at the next safe action boundary?")
+        if self.engine.active and QMessageBox.question(self, "Abort run", question) == QMessageBox.StandardButton.Yes:
             self.engine.abort()
 
     def _on_action(self, current: int, total: int, action: Action) -> None:
@@ -730,11 +928,12 @@ class MainWindow(QMainWindow):
         for problem in problems:
             self.log_event(f"Not corrected: {problem}", logging.WARNING)
 
-    def start_tray_scan(self) -> bool:
+    def start_tray_scan(self, on_instrument: bool = False) -> bool:
         """Scan the empty active tray (Tray Information.vi); the result corrects later runs.
 
-        Runs in simulation like every run until the hardware executor is
-        enabled; a simulated scan is marked so and never corrects hardware data.
+        ``on_instrument`` runs it on the hardware after the operator confirms
+        its motion once; otherwise it is simulated, and a simulated scan is
+        marked so and never corrects hardware data.
         """
         if self.engine.active or self.motion.active:
             QMessageBox.information(self, "Busy", "Wait for the run or the track to stop first.")
@@ -749,6 +948,9 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Cannot scan the tray", str(exc))
             return False
+        if on_instrument:
+            record = {"kind": "tray scan", "tray_name": tray, "tray": self.config.tray.to_dict()}
+            return self._launch_hardware(actions, record, (), {}, None)
         self._run_steps = {}
         self._run_tray_scan = None
         self.engine.start(actions)
@@ -767,7 +969,9 @@ class MainWindow(QMainWindow):
         records = [r for r in self.results if r.get("run_id") == run_id]
         try:
             scan = run_processing.tray_scan_from_records(
-                records, tray_name, source="simulated", sample_interval_cm=geometry.sample_interval_cm,
+                records, tray_name,
+                source="hardware" if (self._run_record or {}).get("mode") == "hardware" else "simulated",
+                sample_interval_cm=geometry.sample_interval_cm,
                 leader_cm=geometry.leader_length_cm, trailer_cm=geometry.trailer_length_cm,
             )
             self._tray_scans = self.repository.save_tray_scan(scan)
@@ -826,7 +1030,8 @@ class MainWindow(QMainWindow):
     def _on_finished(self, state: str) -> None:
         self.instrument_state.publish_queue(run_state=state)
         self.pages["Run"].state.setText(state)
-        self.pages["Run"].detail.setText(f"Simulation {state.lower()}")
+        mode = "Run" if (self._run_record or {}).get("mode") == "hardware" else "Simulation"
+        self.pages["Run"].detail.setText(f"{mode} {state.lower()}")
         self.status_run.setText(f"Run {state.lower()}")
         if state == "Completed":
             self.pages["Run"].clear_highlight()

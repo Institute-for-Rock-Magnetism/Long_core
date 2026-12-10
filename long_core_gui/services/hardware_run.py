@@ -173,6 +173,18 @@ class TreatmentDriver(_PlanRunDriver, Protocol):
 
 
 @dataclass(frozen=True)
+class TreatmentConsent:
+    """The operator's confirmation of one AF/ARM treatment.
+
+    ``displayed_digest`` is the TreatmentPlan digest the dialog showed with
+    plan.describe(); the authorization is refused if it is not this plan's.
+    """
+
+    operator: str
+    displayed_digest: str
+
+
+@dataclass(frozen=True)
 class PauseResume:
     """The operator's RESUME from User's Pause.vi: the offline treatment done and a comment."""
 
@@ -713,13 +725,14 @@ class HardwareRunExecutor:
         if driver is None or self.confirm_treatment is None or planned is None:
             raise RunPlanError("AF/ARM treatments need the treatment driver and a per-treatment confirmation")
         plan = planned.plan
-        operator = self.confirm_treatment(plan)
-        if not operator:
+        consent = self.confirm_treatment(plan)
+        if not isinstance(consent, TreatmentConsent) or not str(consent.operator).strip():
             raise RunAborted(f"{action.purpose or action.opcode.value}: the operator declined the treatment")
         self._check_abort()
-        # Single use, bound to this plan's frames and the DG/ARM sessions open now.
+        # Single use, bound to this plan's frames and the DG/ARM sessions open now;
+        # refused unless the digest the operator was shown is this plan's.
         authorization = TreatmentAuthorization.from_operator_confirmation(
-            plan, driver.transports, confirmed_digest=plan.digest, operator=operator,
+            plan, driver.transports, confirmed_digest=consent.displayed_digest, operator=consent.operator,
         )
 
         def move_tray(step: MoveStep) -> None:

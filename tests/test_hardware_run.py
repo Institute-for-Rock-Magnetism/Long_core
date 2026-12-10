@@ -20,7 +20,7 @@ from long_core_gui.infrastructure.serial_transport import (
 from long_core_gui.infrastructure.simulated_smc25 import SimulatedSmc25
 from long_core_gui.services.hardware_run import (
     FEEDBACK_PULSE, METER_SETTLE_S, HardwareRunExecutor, PauseResume, RunPlanError, SquidRunCalibration,
-    TreatmentDriver, prepare_hardware_run,
+    TreatmentConsent, TreatmentDriver, prepare_hardware_run,
 )
 from long_core_gui.services.track import TrackController, TrackProfile
 from long_core_gui.services.treatments import SerialTreatmentDriver, TreatmentCalibration, TreatmentPlan
@@ -505,7 +505,7 @@ def test_dg_xyz_interleaves_stage_moves_and_coil_frames_in_labview_order():
 
     def confirm(plan):
         asked.append(plan)
-        return "tester"
+        return TreatmentConsent("tester", plan.digest)
 
     result = rig.executor(confirm_treatment=confirm).run()
     assert result.state == "finished", result.error
@@ -543,7 +543,7 @@ def test_degauss_with_arm_is_one_plan_and_the_arm_action_is_skipped():
     assert set(rig.plan.treatments) == {1} and dict(rig.plan.covered) == {2: 1}
     asked, events = [], []
     result = rig.executor(
-        confirm_treatment=lambda plan: asked.append(plan) or "tester", on_action=events.append,
+        confirm_treatment=lambda plan: asked.append(plan) or TreatmentConsent("tester", plan.digest), on_action=events.append,
     ).run()
     assert result.state == "finished", result.error
     (plan,) = asked
@@ -561,13 +561,13 @@ def test_degauss_with_arm_is_one_plan_and_the_arm_action_is_skipped():
 def test_stand_alone_arm_runs_its_plan():
     actions = (move(MoveTarget.HOME), arm(TreatmentType.ARM_TRANSVERSE, Axis.TRANSVERSE, 0.5))
     rig = Rig(actions, treatments=True)
-    result = rig.executor(confirm_treatment=lambda plan: "tester").run()
+    result = rig.executor(confirm_treatment=lambda plan: TreatmentConsent("tester", plan.digest)).run()
     assert result.state == "finished", result.error
     assert rig.coil_commands("arm") == ["ARMCAT", "ARMCF0050", "ARMSS", "ARMCF0000", "ARMSS"]
     assert rig.coil_commands("dg") == []
 
 
-@pytest.mark.parametrize("answer", [None, ""])
+@pytest.mark.parametrize("answer", [None, "", "tester", TreatmentConsent(" ", "")])
 def test_declined_treatment_stops_the_run_before_any_coil_frame(answer):
     rig = Rig((move(MoveTarget.HOME), degauss(), move(MoveTarget.UNLOAD)), treatments=True)
     result = rig.executor(confirm_treatment=lambda plan: answer).run()
@@ -585,7 +585,7 @@ def test_declined_treatment_stops_the_run_before_any_coil_frame(answer):
 
 def test_abort_during_field_up_move_stops_the_track_before_the_ramp_down():
     rig = Rig((move(MoveTarget.HOME), degauss(), move(MoveTarget.UNLOAD)), treatments=True)
-    executor = rig.executor(confirm_treatment=lambda plan: "tester")
+    executor = rig.executor(confirm_treatment=lambda plan: TreatmentConsent("tester", plan.digest))
     stage_2 = p_frame(STATIONS[StationKind.DEGAUSS_STAGE_2])
     original = rig.track.write
     field_up = []
@@ -627,13 +627,13 @@ def test_safe_state_manual_steps_reach_the_operator():
 def test_wait_timeout_goes_to_the_operator_and_defaults_to_stop():
     actions = (move(MoveTarget.HOME), degauss(), move(MoveTarget.UNLOAD))
     rig = Rig(actions, treatments=True, never_track=True)
-    result = rig.executor(confirm_treatment=lambda plan: "tester").run()
+    result = rig.executor(confirm_treatment=lambda plan: TreatmentConsent("tester", plan.digest)).run()
     assert result.state == "failed" and "6406" in result.error
     assert p_frame(STATIONS[StationKind.DEGAUSS_STAGE_2]) not in rig.track_commands()  # never moved field-up
 
     rig = Rig(actions, treatments=True, never_track=True)
     seen = []
-    result = rig.executor(confirm_treatment=lambda plan: "tester",
+    result = rig.executor(confirm_treatment=lambda plan: TreatmentConsent("tester", plan.digest),
                           on_wait_timeout=lambda timeout: seen.append(timeout) or True).run()
     assert result.state == "finished", result.error
     assert seen[0].target == "tracking" and "TRACK indicator" in seen[0].message
@@ -657,7 +657,7 @@ def test_simulation_plans_cannot_run_on_a_hardware_driver():
     rig = Rig((move(MoveTarget.HOME), degauss()), treatments=True, hardware=False)
     rig.driver = treatment_driver(rig.log, hardware=True)
     with pytest.raises(RunPlanError, match="different mode"):
-        rig.executor(confirm_treatment=lambda plan: "tester")
+        rig.executor(confirm_treatment=lambda plan: TreatmentConsent("tester", plan.digest))
     assert rig.log == []
 
 
@@ -678,3 +678,10 @@ def test_pause_waits_for_resume_and_records_the_offline_treatment():
     rig = Rig((move(MoveTarget.HOME), pause, points(DAQType.SAMPLE, [0.0])))
     result = rig.executor(on_pause=lambda action: None).run()
     assert result.state == "aborted" and not result.records
+
+
+def test_treatment_consent_must_quote_the_displayed_plan_digest():
+    rig = Rig((move(MoveTarget.HOME), degauss(), move(MoveTarget.UNLOAD)), treatments=True)
+    result = rig.executor(confirm_treatment=lambda plan: TreatmentConsent("tester", "0" * 64)).run()
+    assert result.state in ("failed", "aborted")
+    assert not any(cmd.startswith(("DCC", "DCA", "DERU")) for cmd in rig.coil_commands("dg"))
