@@ -251,8 +251,11 @@ def test_simulated_run_end_to_end_matches_rem_prop_rows():
     assert len(rows) == len(built) == 3
     for row in rows:
         values = row.values
-        match = built[(engine.run_id, int(row.key.split(":")[2]), values["Meas position"], values["SpecID"])]
-        assert (match.specimen.x, match.specimen.y, match.specimen.z) == pytest.approx((values["Mx"], values["My"], values["Mz"]))
+        # The database is SI: positions in cm, moments in Am2 (1 emu = 1e-3 Am2).
+        position_mm = None if values["Meas position"] is None else values["Meas position"] * 10.0
+        match = built[(engine.run_id, int(row.key.split(":")[2]), position_mm, values["SpecID"])]
+        assert (match.specimen.x * 1e-3, match.specimen.y * 1e-3, match.specimen.z * 1e-3) == pytest.approx(
+            (values["Mx"], values["My"], values["Mz"]))
         assert match.n == values["N meas"]
         assert match.treatment.value == values["Tmax or AF max"]
         direction = match.geographic or match.specimen
