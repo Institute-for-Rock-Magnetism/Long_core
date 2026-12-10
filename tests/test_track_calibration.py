@@ -422,7 +422,9 @@ class TrackSetupPageTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_placeholders_are_listed_and_saving_marks_entered_with_a_source(self):
-        self.assertIn("Track setup", self.window.nav_buttons)
+        # Reached from the Motor page; the Motor sidebar button stays lit.
+        self.assertIs(self.window.stack.currentWidget(), self.page)
+        self.assertTrue(self.window.nav_buttons["Motor test"].isChecked())
         self.assertIn("- Scale (steps/cm)", self.page.missing.text())
         self.assertFalse(self.page._dirty())
         widget, entered, status = self.page._rows["steps_per_cm"]

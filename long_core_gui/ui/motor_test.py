@@ -235,7 +235,9 @@ class MotorTestPage(QWidget):
         self.refresh_button = button("Refresh", "secondary", tooltip="Read position and status again")
         self.refresh_button.clicked.connect(self.refresh_status)
         self.disconnect_button = button("Disconnect"); self.disconnect_button.clicked.connect(self.disconnect_motor)
-        for control in (self.refresh_button, self.disconnect_button, self.connect_button):
+        setup = button("Track setup", "tertiary", tooltip="All LabVIEW Set Up values for the sample handler")
+        setup.clicked.connect(lambda: self.window.show_page("Track setup"))
+        for control in (setup, self.refresh_button, self.disconnect_button, self.connect_button):
             self.header.add_action(control)
         self.connection_chip = self.header.add_chip(chip("Not connected"))
         self.motion_chip = self.header.add_chip(chip("Status not read"))

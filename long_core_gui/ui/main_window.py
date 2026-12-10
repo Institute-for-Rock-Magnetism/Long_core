@@ -87,8 +87,10 @@ class MainWindow(QMainWindow):
     # everywhere (tests, show_page, --page); labels are what the rail shows.
     NAV_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("Measure", ("Overview", "Queue", "Run", "Twin", "Plots", "Run data", "Database")),
-        ("Instrument", ("Instruments", "Commissioning", "Motor test", "Track setup", "Logs")),
+        ("Instrument", ("Instruments", "Commissioning", "Motor test", "Logs")),
     )
+    # Pages reached from another page; its sidebar button stays lit (the sidebar has no room at 700 px).
+    NAV_PARENT = {"Track setup": "Motor test"}
     NAV_LABELS = {"Overview": "Home", "Plots": "Results", "Motor test": "Motor"}
 
     def _build_ui(self) -> None:
@@ -132,6 +134,8 @@ class MainWindow(QMainWindow):
                 control.setIconSize(QSize(18, 18))
                 control.clicked.connect(lambda checked=False, target=name: self.show_page(target))
                 nav.addWidget(control); self.nav_buttons[name] = control; self.stack.addWidget(self.pages[name])
+        for name in self.NAV_PARENT:
+            self.stack.addWidget(self.pages[name])
         nav.addStretch()
 
         safety_card = QFrame(); safety_card.setObjectName("sidebarSafety")
@@ -189,6 +193,9 @@ class MainWindow(QMainWindow):
                     action.setShortcut(QKeySequence(f"Ctrl+{position}"))
                 elif position == 10:
                     action.setShortcut(QKeySequence("Ctrl+0"))
+                for child, parent in self.NAV_PARENT.items():
+                    if parent == name:
+                        go_menu.addAction(child, lambda n=child: self.show_page(n))
 
         help_menu = bar.addMenu("&Help")
         help_menu.addAction("Motor test guide", lambda: self._open_doc("MOTOR_TEST_GUIDE.md"))
@@ -299,9 +306,10 @@ class MainWindow(QMainWindow):
         elif name != "Motor test" and self.pages["Motor test"].busy:
             name = "Motor test"
         self.stack.setCurrentWidget(self.pages[name])
+        lit = self.NAV_PARENT.get(name, name)
         for page_name, control in self.nav_buttons.items():
-            control.setChecked(page_name == name)
-            if page_name != name and (control.hasFocus() or self.focusWidget() is control):
+            control.setChecked(page_name == lit)
+            if page_name != lit and (control.hasFocus() or self.focusWidget() is control):
                 control.clearFocus()  # the old page's button would keep a focus outline
         refresh = getattr(self.pages[name], "refresh", None)
         if refresh: refresh()
