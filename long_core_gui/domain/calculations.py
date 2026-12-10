@@ -176,6 +176,165 @@ def calculate_coordinate_results(
     )
 
 
+# ---------------------------------------------------------------------------
+# LabVIEW Calc/*.vi formulas (Rotate.vi, SPHCAR.vi, IID Calc.vi)
+#
+# Evidence is the formula-node text in the VI heaps, extracted by zlib-inflating
+# Labview_source/Calc/Rotate.vi (heap stream @0x239c) and IID Calc.vi (heap
+# stream @0x1508); the OCR copies are reconstructions/calc/Rotate/
+# diagram_page1.txt:11-25 (Formation) and :94-106 (Sample) and
+# reconstructions/calc/IID_Calc/diagram_page0.txt. Rotate.vi's output is
+# north/east/down: at AZ = 90 and DIP = 90 the Sample formula is the identity.
+# ---------------------------------------------------------------------------
+
+Vector3 = tuple[float, float, float]
+
+
+def _finite_args(**values: float) -> None:
+    errors = {
+        name: "must be a finite number"
+        for name, value in values.items()
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value)
+    }
+    if errors:
+        raise DomainValidationError(errors)
+
+
+def sphcar(lat_deg: float, lon_deg: float) -> Vector3:
+    """SPHCAR.vi: unit vector for a latitude/longitude, in degrees.
+
+    ``(cos(lat)cos(lon), cos(lat)sin(lon), sin(lat))``. SPHCAR.vi has no
+    formula node; its inputs are ``lat``/``lon`` and its outputs ``X``/``Y``/``Z``
+    (SPHCAR.vi heap strings; reconstructions/calc/SPHCAR/front_panel.txt:1-2)
+    and the diagram OCR shows two ``COS`` primitives
+    (reconstructions/calc/SPHCAR/diagram_page0.txt:5,9). The formula is the
+    standard Fortran SPHCAR routine the VI is named after (inferred).
+    """
+
+    _finite_args(lat_deg=lat_deg, lon_deg=lon_deg)
+    lat, lon = radians(lat_deg), radians(lon_deg)
+    return (cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat))
+
+
+def rotate_vi_sample(x: float, y: float, z: float, az_deg: float, dip_deg: float) -> Vector3:
+    """Rotate.vi "Sample" case, verbatim (formula variables AZ and DIP in degrees).
+
+    From the VI's formula node (Rotate.vi heap @0x239c; OCR
+    reconstructions/calc/Rotate/diagram_page1.txt:94-106)::
+
+        Mxr = (Mx * sin(DIP) + Mz * cos(DIP)) * sin(AZ) + My * cos(AZ);
+        Myr = -1 * (Mx * sin(DIP) + Mz * cos(DIP)) * cos(AZ) + My * sin(AZ);
+        Mzr =  -1 * Mx * cos(DIP) + Mz * sin(DIP);
+
+    ``AZ``/``DIP`` are the formula's own variables after Rotate.vi converts
+    degrees to radians ("Radian converesion", constants pi and 180 in the
+    VI's default data). Rotate.vi also holds constants 90, 360, 90, 360 that
+    condition the operator's Sample Azimuth/Dip before the formula; that
+    wiring is not recovered (the block-diagram heap is not decodable with
+    pylabview), so this function takes the formula variables directly. Use
+    :func:`specimen_to_geographic_labview` for the specimen +X convention.
+    """
+
+    _finite_args(x=x, y=y, z=z, az_deg=az_deg, dip_deg=dip_deg)
+    az, dip = radians(az_deg), radians(dip_deg)
+    tilted = x * sin(dip) + z * cos(dip)
+    return (
+        tilted * sin(az) + y * cos(az),
+        -1 * tilted * cos(az) + y * sin(az),
+        -1 * x * cos(dip) + z * sin(dip),
+    )
+
+
+def rotate_vi_formation(vector: Vector3, axis: Vector3, dip_deg: float) -> Vector3:
+    """Rotate.vi "Formation" case, verbatim: rotate ``vector`` by ``dip`` about ``axis``.
+
+    From the VI's formula node (Rotate.vi heap @0x239c; OCR
+    reconstructions/calc/Rotate/diagram_page1.txt:11-25), with ``e`` the
+    SPHCAR.vi axis and ``a`` the input vector::
+
+        nX = (eX*eX*(1-cos(dip)) + cos(dip))*aX + (eX*eY*(1-cos(dip)) - (eZ*sin(dip)))*aY
+             + (eX*eZ*(1-cos(dip)) + (eY*sin(dip))*aZ);
+        nY = (eY*eX*(1-cos(dip)) + (eZ*sin(dip)))*aX + (eY*eY*(1-cos(dip)) + cos(dip))*aY
+             + (eY*eZ*(1-cos(dip)) - (eX*sin(dip))*aZ);
+        nZ = (eZ*eX*(1-cos(dip)) - (eY*sin(dip)))*aX + (eZ*eY*(1-cos(dip)) + (eX*sin(dip)))*aY
+             + (eZ*eZ*(1-cos(dip)) + cos(dip)*aZ);
+
+    This is the right-handed Rodrigues rotation except for the LabVIEW
+    parenthesisation of each third term, which leaves ``eX*eZ*(1-cos)``,
+    ``eY*eZ*(1-cos)`` and ``eZ*eZ*(1-cos)`` unmultiplied by ``aZ``. The
+    quirk is reproduced; it vanishes for a horizontal axis (``eZ = 0``),
+    which is the only axis :func:`geographic_to_tilt_labview` builds.
+    """
+
+    ax, ay, az = vector
+    ex, ey, ez = axis
+    _finite_args(aX=ax, aY=ay, aZ=az, eX=ex, eY=ey, eZ=ez, dip_deg=dip_deg)
+    dip = radians(dip_deg)
+    c, s, k = cos(dip), sin(dip), 1 - cos(dip)
+    return (
+        (ex * ex * k + c) * ax + (ex * ey * k - (ez * s)) * ay + (ex * ez * k + (ey * s) * az),
+        (ey * ex * k + (ez * s)) * ax + (ey * ey * k + c) * ay + (ey * ez * k - (ex * s) * az),
+        (ez * ex * k - (ey * s)) * ax + (ez * ey * k + (ex * s)) * ay + (ez * ez * k + c * az),
+    )
+
+
+def specimen_to_geographic_labview(
+    x: float, y: float, z: float, azimuth_deg: float, plunge_deg: float,
+) -> Vector3:
+    """Specimen XYZ to north/east/down through the Rotate.vi Sample formula.
+
+    ``azimuth_deg``/``plunge_deg`` follow :func:`specimen_to_geographic`: the
+    azimuth and downward plunge of the specimen +X axis, +Y horizontal. With
+    ``AZ = azimuth + 90`` and ``DIP = plunge + 90`` the Rotate.vi formula is
+    exactly that rotation (derived: substituting gives
+    ``N = Mx cos p cos a - My sin a - Mz sin p cos a``, and so on). In
+    LabVIEW terms DIP is the plunge of the specimen Z axis and AZ - 90 its
+    azimuth. Whether LabVIEW's own 90/360 constants implemented this same
+    mapping for operator-typed values is not recovered (inferred).
+    """
+
+    _validate_angle("azimuth_deg", azimuth_deg, 0.0, 360.0, upper_inclusive=False)
+    _validate_angle("plunge_deg", plunge_deg, -90.0, 90.0, upper_inclusive=True)
+    return rotate_vi_sample(x, y, z, (azimuth_deg + 90.0) % 360.0, plunge_deg + 90.0)
+
+
+def geographic_to_tilt_labview(
+    north: float, east: float, down: float, bedding_strike_deg: float, bedding_dip_deg: float,
+) -> Vector3:
+    """Untilt a north/east/down vector through Rotate.vi's Formation case.
+
+    The axis is ``SPHCAR(lat=0, lon=strike + 180)`` and the angle is the
+    bedding dip: a right-handed rotation of ``+dip`` about the reversed
+    right-hand-rule strike, which equals :func:`geographic_to_tilt`'s
+    ``-dip`` about the strike. Rotate.vi feeds SPHCAR a ``lat`` control
+    (heap string ``d"lat``) and holds no constant other than 0, 90, 180, 360
+    and pi, so a horizontal axis (lat 0) is used (inferred). In LabVIEW terms
+    the Formation Azimuth is then the dip direction (strike + 90) and the
+    axis longitude Formation Azimuth + 90 (inferred).
+    """
+
+    _validate_angle("bedding_strike_deg", bedding_strike_deg, 0.0, 360.0, upper_inclusive=False)
+    _validate_angle("bedding_dip_deg", bedding_dip_deg, 0.0, 90.0, upper_inclusive=True)
+    axis = sphcar(0.0, (bedding_strike_deg + 180.0) % 360.0)
+    return rotate_vi_formation((north, east, down), axis, bedding_dip_deg)
+
+
+def iid_calc(x: float, y: float, z: float) -> DirectionalVector:
+    """IID Calc.vi: intensity, inclination and declination of one vector.
+
+    Formula-node text in IID Calc.vi (heap @0x1508; OCR
+    reconstructions/calc/IID_Calc/diagram_page0.txt): intensity
+    ``sqrt(Xv^2 + Yv^2 + Zv^2)``, inclination ``arctan(Zv/sqrt(Xv^2 + Yv^2))``,
+    declination ``arctan(Yv/Xv)`` in degrees with the quadrant fixed by the
+    VI's 180 and 360 constants into [0, 360). That equals
+    :func:`vector_properties` (atan2), which this returns. The VI also has an
+    "ODP inclination correction" True/False case whose selector is not
+    recovered; the standard (positive-down) inclination is returned.
+    """
+
+    return vector_properties(x, y, z)
+
+
 def _validate_angle(
     name: str,
     value: float,
