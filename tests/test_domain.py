@@ -118,10 +118,13 @@ class ActionBuilderTests(unittest.TestCase):
             for action in actions
             if action.opcode is ActionOpcode.SQUID_DAQ
         ]
+        # LabVIEW Build Measurement Array.vi: Bkgnd #1, positions, Bkgnd #2.
         self.assertEqual(
             daq_types,
-            [DAQType.BACKGROUND, DAQType.LEADER, DAQType.SAMPLE, DAQType.TRAILER],
+            [DAQType.BACKGROUND, DAQType.LEADER, DAQType.SAMPLE, DAQType.TRAILER, DAQType.BACKGROUND],
         )
+        backgrounds = [a for a in actions if a.daq_type is DAQType.BACKGROUND]
+        self.assertEqual([a.parameters["background_index"] for a in backgrounds], [1, 2])
         self.assertEqual(actions[-3].opcode, ActionOpcode.SAVE)
         self.assertEqual(actions[-2].move_target, MoveTarget.UNLOAD)
         self.assertEqual(actions[-1].opcode, ActionOpcode.DONE)

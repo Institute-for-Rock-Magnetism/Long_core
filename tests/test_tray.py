@@ -79,19 +79,26 @@ def test_tray_run_action_order_with_treatment_before():
     plan = QueuePlan((disc("B", 2, TreatmentType.DEGAUSS_Z, 10.0), disc("A", 1, TreatmentType.DEGAUSS_Z, 10.0)),
                      HomingPolicy.EVERY_QUEUE)
     actions = ActionBuilder().build(plan, GEOMETRY)
+    # One LabVIEW queue line: Bkgnd #1 once, every holder, Bkgnd #2 once.
     assert shape(actions) == [
         ("MOVE", "Home", None), ("MOVE", "Load", None), ("DG", None, None),
-        ("MOVE", "Measure", 1), ("SQUID DAQ", "Background", 1), ("SQUID DAQ", "Sample", 1), ("SAVE", "A", 1),
-        ("MOVE", "Measure", 2), ("SQUID DAQ", "Background", 2), ("SQUID DAQ", "Sample", 2), ("SAVE", "B", 2),
+        ("SQUID DAQ", "Background", None),
+        ("MOVE", "Measure", 1), ("SQUID DAQ", "Sample", 1), ("SAVE", "A", 1),
+        ("MOVE", "Measure", 2), ("SQUID DAQ", "Sample", 2), ("SAVE", "B", 2),
+        ("SQUID DAQ", "Background", None),
         ("MOVE", "Unload", None), ("DONE", None, None),
     ]
     load = actions[1]
     assert [tuple(item) for item in load.parameters["tray"]] == [(1, "A"), (2, "B")]
-    for holder, move in ((1, actions[3]), (2, actions[7])):
+    for holder, move in ((1, actions[4]), (2, actions[7])):
         assert move.parameters["reference_cm"] == pytest.approx(GEOMETRY.reference_for_holder(holder, StationKind.SQUID))
     sample = actions[5]
-    assert sample.parameters["positions_mm"] == [pytest.approx(GEOMETRY.holder_center_cm(1) * 10)]
-    assert "positions_mm" not in actions[4].parameters  # background at Bkgnd #1, no holder position
+    [point] = sample.parameters["points"]
+    assert point["position_cm"] == pytest.approx(GEOMETRY.holder_center_cm(1))
+    assert point["reference_cm"] == pytest.approx(GEOMETRY.reference_for_holder(1, StationKind.SQUID))
+    assert point["holder"] == 1
+    assert [actions[3].parameters["background_index"], actions[10].parameters["background_index"]] == [1, 2]
+    assert "points" not in actions[3].parameters
     assert [a.sample_id for a in actions if a.opcode is ActionOpcode.SAVE] == ["A", "B"]
 
 
@@ -130,10 +137,13 @@ def test_more_than_eight_specimens_and_ms_are_refused():
                                         HomingPolicy.NEVER))
 
 
-def test_plans_without_holders_keep_todays_order():
+def test_plans_without_holders_measure_each_line_between_two_backgrounds():
     actions = ActionBuilder().build(QueuePlan((disc("A"), uchannel("U")), HomingPolicy.NEVER))
+    # A discrete sample off the tray sits in holder 1; discrete skips leader and trailer.
     daq = [a.daq_type for a in actions if a.sample_id == "A" and a.daq_type]
-    assert daq == [DAQType.BACKGROUND, DAQType.LEADER, DAQType.SAMPLE, DAQType.TRAILER]
+    assert daq == [DAQType.BACKGROUND, DAQType.SAMPLE, DAQType.BACKGROUND]
+    daq = [a.daq_type for a in actions if a.sample_id == "U" and a.daq_type]
+    assert daq == [DAQType.BACKGROUND, DAQType.LEADER, DAQType.SAMPLE, DAQType.TRAILER, DAQType.BACKGROUND]
     assert sum(a.move_target is MoveTarget.LOAD for a in actions) == 2
 
 
@@ -187,8 +197,10 @@ class TrayRunEngineTests(unittest.TestCase):
         self.assertEqual([(r["sample_id"], r["holder"]) for r in samples], [("A", 1), ("B", 2)])
         for record in samples:
             self.assertAlmostEqual(record["position_mm"], geometry.holder_center_cm(record["holder"]) * 10)
+            self.assertAlmostEqual(record["position_cm"], geometry.holder_center_cm(record["holder"]))
         backgrounds = [r for r in self.records if r["daq_type"] == "Background"]
-        self.assertEqual([(r["holder"], r["position_mm"]) for r in backgrounds], [(1, None), (2, None)])
+        self.assertEqual([(r["background_index"], r["holder"], r["position_cm"]) for r in backgrounds],
+                         [(1, None, None), (2, None, None)])
 
         # The tray reference stops where each holder's centre is under the SQUID, with that holder active.
         for holder in (1, 2):
@@ -262,7 +274,8 @@ class TrayWindowTests(unittest.TestCase):
         pump_until(lambda: not window.engine.active, timeout=15)
         self.assertEqual(window.engine.state, "Completed")
         self.assertEqual({r["sample_id"] for r in window.results if r["daq_type"] == "Sample"}, {"A", "B"})
-        self.assertEqual({r.get("holder") for r in window.results}, {1, 2})
+        self.assertEqual({r.get("holder") for r in window.results if r["daq_type"] == "Sample"}, {1, 2})
+        self.assertEqual([r["background_index"] for r in window.results if r["daq_type"] == "Background"], [1, 2])
         run = window.repository.list_runs()[0]
         self.assertEqual([s["sample"]["sample_id"] for s in run["plan"]["steps"]], ["A", "B"])
         self.assertEqual(len(window.queue_steps), 3)  # LATER stays queued

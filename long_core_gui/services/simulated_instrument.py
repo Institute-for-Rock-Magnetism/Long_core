@@ -6,7 +6,7 @@ from time import monotonic
 from typing import Callable
 
 from ..domain import Action, ActionOpcode, Axis, DAQType, MoveTarget
-from ..domain.travel import check_target, daq_coordinate_cm, daq_target_cm
+from ..domain.travel import background_target_cm, check_target, daq_coordinate_cm, daq_target_cm
 from ..domain.twin import (
     TRACK_POLL_INTERVAL, CoilState, Provenance, SquidAxisState, SquidState,
     StationKind, TrackSample, cm_to_steps, steps_to_cm,
@@ -233,6 +233,45 @@ class SimulatedInstrument:
         self.phase(action.opcode.value, program, **detail)
         if squid:
             self._set_squid(status="DAQ On", position_cm=coordinate)
+        return True
+
+    def daq_point(self, action: Action, point: dict | None, index: int, total: int) -> bool:
+        """Move for one contract DAQ point (or a background station) and wait Delay after move."""
+        geometry = self.geometry
+        parameters = action.parameters
+        daq_type = action.daq_type
+        coordinate = None
+        if daq_type is DAQType.BACKGROUND:
+            background = int(parameters.get("background_index", 1))
+            target = background_target_cm(geometry, background)
+            velocity = geometry.background_velocity_cm_s
+            role = f"Bkgnd #{background}"
+            program = f"SQUID Background #{background}"
+            what = f"{action.sample_id or 'tray'} background #{background}"
+        else:
+            target = float(point["reference_cm"])
+            coordinate = float(point["position_cm"])
+            velocity = geometry.sensor_velocity_cm_s
+            role = daq_type.value
+            program = f"SQUID {role}"
+            holder = point.get("holder")
+            if holder is not None and self._tray_loaded:
+                self.store.publish_tray(active_holder=holder)
+            what = f"Holder {holder} at the SQUID" if holder is not None else f"{action.sample_id or 'tray'} {role.lower()} at {coordinate:g} cm"
+        detail = dict(daq_type=role, daq_index=index, daq_total=total)
+        if self.track.position_steps != cm_to_steps(target, geometry):
+            if self.squid.status == "DAQ On":
+                self._set_squid(status="Stand By")
+            self.phase("MOVE TO POS x", "Moving to next sample position", **detail)
+            if not self._move(target, velocity, what=what):
+                return False
+            # Long Core Engine page 26: MOVE DONE? then Delay after move (sec) x 1000 ms.
+            self.phase("MOVE DONE?", "Motion Stopped", **detail)
+            delay = float(parameters.get("delay_after_move_s", geometry.delay_after_move_s) or 0.0)
+            if not self.wait(delay / self.speed):
+                return False
+        self.phase(action.opcode.value, program, **detail)
+        self._set_squid(status="DAQ On", position_cm=coordinate)
         return True
 
     def daq_reading(self, action: Action, record: dict) -> None:

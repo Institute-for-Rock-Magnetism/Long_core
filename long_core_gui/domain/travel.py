@@ -42,6 +42,12 @@ def daq_target_cm(
     return sensor - geometry.away_sign * daq_coordinate_cm(geometry, daq_type, position_mm, index, total)
 
 
+def background_target_cm(geometry: TrackGeometry, index: int = 1) -> float:
+    """Track position of the tray reference for SQUID Bkgnd #1 or #2 (Set Up Sample Handler Positions)."""
+    kind = StationKind.BACKGROUND_2 if index == 2 else StationKind.BACKGROUND_1
+    return geometry.station(kind).position_cm
+
+
 def check_target(geometry: TrackGeometry, position_cm: float, what: str) -> float:
     problem = geometry.travel_problem(position_cm, what)
     if problem:
@@ -81,9 +87,13 @@ def action_targets(actions: Iterable[Action], geometry: TrackGeometry):
             squid = action.opcode is ActionOpcode.SQUID_DAQ
             daq_type = action.daq_type
             who = f"{action.sample_id} " if action.sample_id else ""
-            positions = action.parameters.get("positions_mm")
+            parameters = action.parameters
+            positions = parameters.get("positions_mm")
             if daq_type is DAQType.BACKGROUND:
-                yield daq_target_cm(geometry, squid, daq_type), f"{who}background"
+                yield background_target_cm(geometry, parameters.get("background_index", 1)), f"{who}background"
+            elif parameters.get("points"):
+                for point in parameters["points"]:
+                    yield float(point["reference_cm"]), f"{who}{daq_type.value.lower()} at {point['position_cm']:g} cm"
             elif positions:
                 for position in positions:
                     yield daq_target_cm(geometry, squid, daq_type, position), f"{who}{daq_type.value.lower()} at {position:g} mm"
