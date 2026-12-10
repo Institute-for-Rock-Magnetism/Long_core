@@ -245,3 +245,45 @@ class TrayScanLibrary:
     def from_dict(cls, data: Mapping[str, Any]) -> "TrayScanLibrary":
         _check_unknown(data, {"scans"})
         return cls(tuple(TrayScan.from_dict(item) for item in data.get("scans", ())))
+
+
+#: Keys a processed row adds to READING_KEYS (domain/processing.py fills them;
+#: the .DAT writer and the IRM database export read them). Names follow the
+#: LabVIEW Long Core Header Writer.vi columns where one exists.
+PROCESSED_KEYS: tuple[str, ...] = (
+    "x_meter", "y_meter", "z_meter",          # SQUID meter offsets captured at Bkgnd #1 (emu); None if not captured
+    "bkg1_x", "bkg1_y", "bkg1_z", "bkg1_elapsed_s",  # Bkgnd #1 of this sample's measurement
+    "bkg2_x", "bkg2_y", "bkg2_z", "bkg2_elapsed_s",  # Bkgnd #2; None when not measured
+    "x_drift", "y_drift", "z_drift",          # drift subtracted at this reading (emu); 0 when not drift corrected
+    "x_tray", "y_tray", "z_tray",             # tray scan value subtracted (emu); 0 when not tray corrected
+    "x_corr", "y_corr", "z_corr",             # mean - drift - tray (emu)
+    "drift_corrected", "tray_corrected",      # bool flags as applied
+    "tray_taken_at",                          # TrayScan.taken_at used, or None
+    "intensity",                              # |corr| / normaliser (emu/cm^3 for volume or area*response)
+    "inc_unrotated", "dec_unrotated",         # specimen frame
+    "inc_sample", "dec_sample",               # Rotate.vi Sample case (azimuth/dip); None without orientation
+    "inc_formation", "dec_formation",         # Rotate.vi Formation case; None without bedding
+)
+
+#: Action contract (domain/actions.py emits, run executors consume):
+#:
+#: * MOVE HOME / LOAD / UNLOAD: move_target names the station; no parameters needed.
+#: * SQUID_DAQ BACKGROUND: parameters {"background_index": 1 | 2,
+#:   "daqs_to_average": n, "delay_after_move_s": s, "subject": ..., "measurement_mode": ...,
+#:   "sample_metadata": {...} | None}. The executor moves the tray to the
+#:   background station (StationKind.BACKGROUND_1 / _2), waits the delay, then
+#:   averages n DAQs. Bkgnd #1 also captures the SQUID meter offsets.
+#: * SQUID_DAQ LEADER / SAMPLE / TRAILER: parameters {"points": [{"position_cm": p,
+#:   "reference_cm": r, "holder": h | None}, ...], "daqs_to_average": n,
+#:   "delay_after_move_s": s, "subject": ..., "measurement_mode": ..., "sample_metadata": {...} | None}.
+#:   For each point: move the tray reference to track position ``reference_cm``
+#:   (that puts ``position_cm`` under the SQUID), wait ``delay_after_move_s``,
+#:   average n DAQs, emit one READING_KEYS record.
+#: * DG / ARM: one treatment; value is the peak field (mT for AF, as LabVIEW
+#:   enters it) and axis the coil axis; parameters carry "treatment_type" and,
+#:   for ARM, "bias_field". Each needs its own operator confirmation on hardware.
+#: * PAUSE with parameters {"offline": "IRM" | "Pause", "value": v | None}: wait for the
+#:   operator's RESUME (LabVIEW User's Pause.vi) and record the offline
+#:   treatment and an 80-character comment.
+#: * SAVE: parameters {"run_number": n, ...}; the executor checkpoints the run's
+#:   records so far.
