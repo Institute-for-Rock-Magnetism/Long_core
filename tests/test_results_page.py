@@ -145,16 +145,17 @@ class ResultsPageTests(unittest.TestCase):
 
         self.assertTrue(self.page.show_sample("UC-1"))
         self.assertFalse(self.page.follow_live)
-        self.assertEqual([p.position_mm for p in self.page.series.positions], [0.0, 10.0, 20.0])
+        # LabVIEW discrete: each specimen is read once, at its holder centre (holder 1 at 50 mm).
+        self.assertEqual([p.position_mm for p in self.page.series.positions], [50.0])
         self.assertEqual(self.page.table.rowCount(), 2)
         self.assertEqual(self.page.table.item(1, 1).text(), "AF 10 mT")
         self.assertEqual(self.page.table.item(0, 5).text(), "1.000")
-        self.assertEqual(self.page.position_combo.count(), 4)  # All positions + 3
+        self.assertEqual(self.page.position_combo.count(), 2)  # All positions + the holder centre
         self.assertEqual(len(self.page.zijderveld.points), 2)
         self.assertEqual(self.page.decay.x_label, "AF field (mT)")
-        self.assertFalse(self.page.equal_area.connect)  # all positions: one point per position
-        self.assertEqual(len(self.page.equal_area.points), 3)
-        self.page.position_combo.setCurrentIndex(self.page.position_combo.findData(10.0))
+        self.assertTrue(self.page.equal_area.connect)  # one position: the demagnetization path
+        self.assertEqual(len(self.page.equal_area.points), 2)
+        self.page.position_combo.setCurrentIndex(self.page.position_combo.findData(50.0))
         self.assertTrue(self.page.equal_area.connect)
         self.assertEqual(len(self.page.equal_area.points), 2)
 
@@ -201,7 +202,7 @@ class ResultsPageTests(unittest.TestCase):
         self.assertEqual(self.page.selected_step, 2)
         self.assertEqual(self.page.table.currentRow(), 1)
         self.assertEqual(self.page.zijderveld.highlight, ("step", 2))
-        self.assertEqual(self.page.equal_area.caption.split(",")[0], "Step 2")  # all positions: the selected step
+        self.assertEqual(self.page.equal_area.caption.split(",")[0], "Demagnetization path")  # one position: the path
         self.page.table.setCurrentCell(0, 2)
         self.assertEqual(self.page.selected_step, 1)
         self.assertEqual(self.page.decay.highlight, ("step", 1))
@@ -269,7 +270,7 @@ class ResultsPageTests(unittest.TestCase):
         target = Path(self.temp.name) / "net.csv"
         self.page.equal_area.export_csv(target)
         header = target.read_text(encoding="utf-8").splitlines()[0]
-        self.assertEqual(header, "Step,Treatment,Frame,Dec,Inc,M,M/M0,Position (mm),x,y,Hemisphere")
+        self.assertEqual(header, "Step,Treatment,Frame,Dec,Inc,M,M/M0,x,y,Hemisphere")  # one position: no column
         image = Path(self.temp.name) / "decay.png"
         self.assertTrue(self.page.decay.save_image(image))
         self.assertGreater(image.stat().st_size, 0)

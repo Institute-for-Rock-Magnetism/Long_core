@@ -64,15 +64,15 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.window.start_run()
         self.assertFalse(self.window.pages["Queue"].isEnabled())
         pump_until(lambda: not self.window.engine.active)
-        # A tray run reads the background, then each cup once at its centre.
-        self.assertEqual([r["daq_type"] for r in self.window.results], ["Background", "Sample"])
-        self.assertEqual(len(self.repo.list_runs()[0]["results"]), 2)
+        # LabVIEW order: Bkgnd #1, each cup once at its centre, then Bkgnd #2.
+        self.assertEqual([r["daq_type"] for r in self.window.results], ["Background", "Sample", "Background"])
+        self.assertEqual(len(self.repo.list_runs()[0]["results"]), 3)
         self.assertEqual(self.repo.list_runs()[0]["state"], "Completed")
         self.assertEqual(run.progress.value(), 100)
         self.assertTrue(self.window.pages["Queue"].isEnabled())
         data = self.window.pages["Run data"]
         data.run.setCurrentIndex(1)
-        self.assertEqual(data.table.rowCount(), 2)
+        self.assertEqual(data.table.rowCount(), 3)
         output = Path(self.temp.name)/"export.csv"
         self.repo.export_results(output, data.records)
         self.assertIn("CORE-01", output.read_text())
