@@ -122,7 +122,8 @@ sends nothing to the motor. The table shows IN (cm / 2.54, as Track Utilities
 does), cm, steps and Placeholder/Taught/Simulated. Teaching is refused before
 Find home, and for a position beyond a limit switch.
 
-**Track setup page.** Every LabVIEW Set Up value has its LabVIEW label,
+**Track setup page** (the **Track setup** button on the Motor page, or Go > Track setup).
+Every LabVIEW Set Up value has its LabVIEW label,
 unit, an **Entered** tick and a status: Placeholder, Site record, Measured,
 Entered or Simulated. Velocities show the SMC25 speed (cm/s × Scale),
 capped at `motor_test.max_speed`. LabVIEW's last move left M 5235 steps/s in
