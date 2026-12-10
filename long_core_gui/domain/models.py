@@ -369,8 +369,12 @@ class QueueStep:
     pause_seconds: Optional[float] = None
     continuous: Optional[ContinuousMeasurementParameters] = None
     discrete: Optional[DiscreteMeasurementParameters] = None
+    # Discrete tray holder (cup) 1..MAX_TRAY_HOLDERS for this sample; None when
+    # the sample is not on the tray (queued for a later run) or for Continuous.
+    holder: Optional[int] = None
 
     _FIELDS: ClassVar[set[str]] = {
+        "holder",
         "sample",
         "measurement_type",
         "treatment_type",
@@ -418,6 +422,13 @@ class QueueStep:
                 errors["discrete"] = "is required for Discrete measurement"
             if self.continuous is not None:
                 errors["continuous"] = "must be null for Discrete measurement"
+        if self.holder is not None:
+            from .twin import MAX_TRAY_HOLDERS
+
+            if isinstance(self.holder, bool) or not isinstance(self.holder, int) or not 1 <= self.holder <= MAX_TRAY_HOLDERS:
+                errors["holder"] = f"must be a holder from 1 to {MAX_TRAY_HOLDERS} or null"
+            elif self.measurement_mode is not MeasurementMode.DISCRETE:
+                errors["holder"] = "is only valid for Discrete measurement"
         if self.treatment_type is TreatmentType.PAUSE:
             if self.pause_seconds is None:
                 errors["pause_seconds"] = "is required for Pause treatment"
@@ -448,6 +459,7 @@ class QueueStep:
             "pause_seconds": self.pause_seconds,
             "continuous": self.continuous.to_dict() if self.continuous else None,
             "discrete": self.discrete.to_dict() if self.discrete else None,
+            "holder": self.holder,
         }
 
     @classmethod
@@ -501,6 +513,7 @@ class QueueStep:
                 if discrete_data is not None
                 else None
             ),
+            holder=data.get("holder"),
         )
 
 

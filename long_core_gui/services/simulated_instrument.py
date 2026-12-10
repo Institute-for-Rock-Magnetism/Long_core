@@ -6,9 +6,10 @@ from time import monotonic
 from typing import Callable
 
 from ..domain import Action, ActionOpcode, Axis, DAQType, MoveTarget
+from ..domain.travel import background_target_cm, check_target, daq_coordinate_cm, daq_target_cm
 from ..domain.twin import (
     TRACK_POLL_INTERVAL, CoilState, Provenance, SquidAxisState, SquidState,
-    StationKind, TrackSample, cm_to_steps,
+    StationKind, TrackSample, cm_to_steps, steps_to_cm,
 )
 from .twin_feed import InstrumentStateStore
 
@@ -40,6 +41,14 @@ class SimulatedInstrument:
         self.squid = SquidState(x=axis, y=axis, z=axis, provenance=_SIM)
         self._holding = False
         self._coils: dict[str, CoilState] = {}
+        self._tray_loaded = False
+        # The simulated tray stays where the previous simulated run, homing or
+        # click-to-move left it, and keeps its home reference.
+        previous = store.snapshot().simulated_track
+        if previous.source == "run-sim" and previous.last is not None and previous.last.position_steps is not None:
+            steps = previous.last.position_steps
+            self.position_cm = steps_to_cm(steps, self.geometry)
+            self.track = replace(self.track, position_steps=steps, homed=previous.last.homed)
 
     def begin(self) -> None:
         self._publish_track(reset=True)
@@ -67,6 +76,9 @@ class SimulatedInstrument:
             self._publish_track()
 
     def finish(self) -> None:
+        if self._tray_loaded:
+            self._tray_loaded = False
+            self.store.publish_tray((), None)
         if self.track.moving:
             self._publish_track(
                 event="stopped", moving=False, direction=0, target_steps=None, remaining_steps=0,
@@ -78,10 +90,11 @@ class SimulatedInstrument:
             if coil.status in {"Ramp Up", "Tracking", "Ramp Down", "Axial ON", "Trans. ON", "Firing"}:
                 self._coil(kind, _STANDBY[kind], coil.axis, 0)
 
-    def _move(self, target_cm: float, velocity: float, *, home: bool = False) -> bool:
+    def _move(self, target_cm: float, velocity: float, *, home: bool = False, what: str = "Move") -> bool:
         geometry = self.geometry
-        if not home:
-            target_cm = min(geometry.track_length_cm, max(0.0, target_cm))
+        # Refuse, never clamp: a target beyond a limit switch means the setup
+        # (stations, holders, Track Length) is wrong, and the run must say so.
+        check_target(geometry, target_cm, what)
         start = self.position_cm
         start_steps = cm_to_steps(start, geometry)
         target_steps = cm_to_steps(target_cm, geometry)
@@ -114,8 +127,8 @@ class SimulatedInstrument:
         )
         return True
 
-    def _move_done(self, target: float, velocity: float, *, home: bool = False) -> bool:
-        if not self._move(target, velocity, home=home):
+    def _move_done(self, target: float, velocity: float, *, home: bool = False, what: str = "Move") -> bool:
+        if not self._move(target, velocity, home=home, what=what):
             return False
         self.phase("MOVE DONE?", "Motion Stopped")
         return self.wait(0.09 / self.speed)
@@ -134,7 +147,7 @@ class SimulatedInstrument:
     ) -> bool:
         """Expand the non-DAQ portion of an action before the worker resumes."""
         if action.opcode is ActionOpcode.MOVE:
-            return self._execute_move(action.move_target, next_action)
+            return self._execute_move(action, next_action)
         if action.opcode is ActionOpcode.DG:
             bias = next_action if self._arm_follows(action, next_action) else None
             return self._degauss(action.axis, action.value, bias)
@@ -147,6 +160,8 @@ class SimulatedInstrument:
             return self._degauss(af_axis, None, action)
         if action.opcode is ActionOpcode.IRM:
             return self._irm(action.value)
+        if action.opcode is ActionOpcode.SAVE and self._tray_loaded:
+            self.store.publish_tray(active_holder=None)
         labels = {
             ActionOpcode.FURNACE: ("FURNANCE", "Furnace"),
             ActionOpcode.PAUSE: ("Pause", "Pause"),
@@ -156,18 +171,35 @@ class SimulatedInstrument:
         self.phase(*labels[action.opcode])
         return True
 
-    def _execute_move(self, target: MoveTarget, next_action: Action | None) -> bool:
+    def _execute_move(self, action: Action, next_action: Action | None) -> bool:
         geometry = self.geometry
+        target = action.move_target
+        parameters = action.parameters
+        velocity = parameters.get("velocity_cm_s")
+        if "tray" in parameters and target is MoveTarget.LOAD:
+            self._tray_loaded = True
+            self.store.publish_tray(parameters["tray"], None)
         if target is MoveTarget.HOME:
             self.phase("MOVE TO HOME", "Looking for Home Switch")
-            return self._move_done(geometry.reference_cm, geometry.load_unload_velocity_cm_s, home=True)
+            return self._move_done(geometry.reference_cm, velocity or geometry.load_unload_velocity_cm_s, home=True,
+                                   what="Home")
+        if "reference_cm" in parameters:
+            # Click-to-move or a tray holder: the tray reference goes to a fixed track position.
+            holder = parameters.get("holder")
+            if holder is not None and self._tray_loaded:
+                self.store.publish_tray(active_holder=holder)
+            # LabVIEW's status text; the twin shows the holder from active_holder.
+            self.phase("MOVE TO POS x", "Moving to next sample position")
+            default = geometry.sensor_velocity_cm_s if target is MoveTarget.MEASURE else geometry.load_unload_velocity_cm_s
+            what = f"Holder {holder} at the SQUID" if holder is not None else (action.purpose or "Move")
+            return self._move_done(float(parameters["reference_cm"]), velocity or default, what=what)
         if target is MoveTarget.MEASURE:
             self.phase("MOVE TO POS x", "Moving to next sample position")
             sensor = StationKind.MS if next_action and next_action.opcode is ActionOpcode.MS_DAQ else StationKind.SQUID
-            return self._move_done(self._station(sensor), geometry.sensor_velocity_cm_s)
+            return self._move_done(self._station(sensor), velocity or geometry.sensor_velocity_cm_s)
         self.phase("MOVE TO UNLOAD" if target is MoveTarget.UNLOAD else "MOVE TO POS x",
                    "Moving to the Load/Unload position")
-        return self._move_done(self._station(StationKind.LOAD_UNLOAD), geometry.load_unload_velocity_cm_s)
+        return self._move_done(self._station(StationKind.LOAD_UNLOAD), velocity or geometry.load_unload_velocity_cm_s)
 
     def _set_squid(self, **changes) -> None:
         self.squid = replace(self.squid, t=monotonic(), **changes)
@@ -180,35 +212,66 @@ class SimulatedInstrument:
         squid = action.opcode is ActionOpcode.SQUID_DAQ
         daq_type = action.daq_type
         coordinate = None
+        target = daq_target_cm(geometry, squid, daq_type, position_mm, index, total)
         if daq_type is DAQType.BACKGROUND:
-            target = self._station(StationKind.BACKGROUND_1)
             velocity = geometry.background_velocity_cm_s
             role = "Bkgnd #1" if squid else "Zero MS"
             program = "SQUID Background #1" if squid else "MS Zero"
         else:
             role = daq_type.value
             program = f"{'SQUID' if squid else 'MS'} {role}"
-            if position_mm is None:
-                extent = geometry.tray_extents_cm[(DAQType.LEADER, DAQType.SAMPLE, DAQType.TRAILER).index(daq_type)]
-                coordinate = extent[0] + (extent[1] - extent[0]) * ((index - 0.5) / total)
-            else:
-                coordinate = position_mm / 10.0
-            sensor = self._station(StationKind.SQUID if squid else StationKind.MS)
-            target = sensor - geometry.away_sign * coordinate
+            coordinate = daq_coordinate_cm(geometry, daq_type, position_mm, index, total)
             velocity = geometry.sensor_velocity_cm_s
-        bounded_target = min(geometry.track_length_cm, max(0.0, target))
         detail = dict(daq_type=role, daq_index=index, daq_total=total)
-        if self.track.position_steps != cm_to_steps(bounded_target, geometry):
+        if self.track.position_steps != cm_to_steps(target, geometry):
             if squid and self.squid.status == "DAQ On":
                 self._set_squid(status="Stand By")
             self.phase("MOVE TO POS x", "Moving to next sample position", **detail)
-            if not self._move_done(bounded_target, velocity):
+            label = f"{action.sample_id or ''} {role.lower()}".strip()
+            if not self._move_done(target, velocity, what=label):
                 return False
         self.phase(action.opcode.value, program, **detail)
         if squid:
-            if coordinate is not None:
-                coordinate += (target - bounded_target) * geometry.away_sign
             self._set_squid(status="DAQ On", position_cm=coordinate)
+        return True
+
+    def daq_point(self, action: Action, point: dict | None, index: int, total: int) -> bool:
+        """Move for one contract DAQ point (or a background station) and wait Delay after move."""
+        geometry = self.geometry
+        parameters = action.parameters
+        daq_type = action.daq_type
+        coordinate = None
+        if daq_type is DAQType.BACKGROUND:
+            background = int(parameters.get("background_index", 1))
+            target = background_target_cm(geometry, background)
+            velocity = geometry.background_velocity_cm_s
+            role = f"Bkgnd #{background}"
+            program = f"SQUID Background #{background}"
+            what = f"{action.sample_id or 'tray'} background #{background}"
+        else:
+            target = float(point["reference_cm"])
+            coordinate = float(point["position_cm"])
+            velocity = geometry.sensor_velocity_cm_s
+            role = daq_type.value
+            program = f"SQUID {role}"
+            holder = point.get("holder")
+            if holder is not None and self._tray_loaded:
+                self.store.publish_tray(active_holder=holder)
+            what = f"Holder {holder} at the SQUID" if holder is not None else f"{action.sample_id or 'tray'} {role.lower()} at {coordinate:g} cm"
+        detail = dict(daq_type=role, daq_index=index, daq_total=total)
+        if self.track.position_steps != cm_to_steps(target, geometry):
+            if self.squid.status == "DAQ On":
+                self._set_squid(status="Stand By")
+            self.phase("MOVE TO POS x", "Moving to next sample position", **detail)
+            if not self._move(target, velocity, what=what):
+                return False
+            # Long Core Engine page 26: MOVE DONE? then Delay after move (sec) x 1000 ms.
+            self.phase("MOVE DONE?", "Motion Stopped", **detail)
+            delay = float(parameters.get("delay_after_move_s", geometry.delay_after_move_s) or 0.0)
+            if not self.wait(delay / self.speed):
+                return False
+        self.phase(action.opcode.value, program, **detail)
+        self._set_squid(status="DAQ On", position_cm=coordinate)
         return True
 
     def daq_reading(self, action: Action, record: dict) -> None:

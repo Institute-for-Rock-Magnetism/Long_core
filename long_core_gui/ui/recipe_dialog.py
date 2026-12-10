@@ -6,6 +6,18 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout
 from ..domain import (QueueStep, MeasurementMode, MeasurementType, TreatmentType, TreatmentOrder, ContinuousMeasurementParameters, DiscreteMeasurementParameters)
 
 
+def measurement_choices(current: str | None = None) -> list[str]:
+    """Measurement types this instrument can do: it has no susceptibility (MS) module.
+
+    A step saved earlier with Magnetic Susceptibility keeps it as a choice so
+    editing it does not silently change it.
+    """
+    values = [v.value for v in MeasurementType if v is not MeasurementType.MAGNETIC_SUSCEPTIBILITY]
+    if current == MeasurementType.MAGNETIC_SUSCEPTIBILITY.value:
+        values.insert(1, current)
+    return values
+
+
 class RecipeDialog(QDialog):
     def __init__(self, step: QueueStep, parent=None) -> None:
         super().__init__(parent)
@@ -20,7 +32,8 @@ class RecipeDialog(QDialog):
         form.setContentsMargins(20, 20, 20, 20); form.setSpacing(14)
         self.choices = {}
         for key, title, enum in (("measurement_type", "Measurement", MeasurementType), ("measurement_mode", "Mode", MeasurementMode), ("treatment_type", "Treatment", TreatmentType), ("treatment_order", "Order", TreatmentOrder)):
-            field = QComboBox(); field.addItems([v.value for v in enum])
+            field = QComboBox()
+            field.addItems(measurement_choices(data.get(key)) if enum is MeasurementType else [v.value for v in enum])
             if data.get(key): field.setCurrentText(data[key])
             self.choices[key] = field; form.addRow(title, field)
         self.treatment_value = QLineEdit("" if step.treatment_value is None else str(step.treatment_value))
@@ -95,8 +108,10 @@ class RecipeDialog(QDialog):
             if measurement is MeasurementType.NONE:
                 data["measurement_mode"] = None
                 data["continuous"] = data["discrete"] = None
+                data["holder"] = None  # cups hold Discrete samples only
             elif data["measurement_mode"] == MeasurementMode.CONTINUOUS.value:
                 data["discrete"] = None
+                data["holder"] = None
             else:
                 data["continuous"] = None
                 if not data["discrete"]["positions_mm"]:

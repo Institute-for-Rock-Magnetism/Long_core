@@ -18,7 +18,9 @@ from ..infrastructure.protocols import (
     SampleHandlerCommands as Commands, Smc25PollCode, decode_smc25_position, encode_smc25_position,
     parse_smc25_poll,
 )
-from ..infrastructure.serial_transport import MotionAuthorization, SerialTransport
+from ..infrastructure.serial_transport import (
+    MotionAuthorization, RunAuthorization, SerialTransport, TrackCommandDenied,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -460,6 +462,62 @@ class TrackController:
                     raise TrackStopped("Track stopped by the operator")
                 self._homed = mode == 1
             self._observe("home", moving=False, remaining_steps=result.remaining, direction=0, message="")
+            return result
+
+    # -- run-scoped motion (RunAuthorization, "confirm once per run") ----------
+
+    def run_home(self, *, authorization: RunAuthorization) -> TrackMotion:
+        """The home search the operator confirmed for this run (profile, direction, H1)."""
+        if not isinstance(authorization, RunAuthorization):
+            raise TrackCommandDenied("a run home needs the run authorization")
+        confirmed = authorization.plan.home_commands
+        if not confirmed:
+            raise TrackCommandDenied("the confirmed run does not include a home search")
+        direction = confirmed[4]
+        if self.home_commands(1, direction=direction) != confirmed:
+            raise TrackCommandDenied("the home search differs from the confirmed run")
+        if not authorization.active:
+            raise TrackCommandDenied("the run authorization has ended")
+        # The operator saw the direction in the run confirmation.
+        return self.home(1, direction=direction, allow_positive=direction == "+", authorization=authorization)
+
+    def move_absolute_in_run(
+        self, target: int, profile: TrackProfile, *, authorization: RunAuthorization,
+    ) -> TrackMotion:
+        """Move to one confirmed absolute target (P<target>, G) at one confirmed profile.
+
+        The target, its profile and the calibrated limits are checked against
+        the run authorization before any frame is written; the transport then
+        checks every frame again. Requires home in this transport session.
+        """
+        if not isinstance(authorization, RunAuthorization):
+            raise TrackCommandDenied("a run move needs the run authorization")
+        profile_commands = self._check_profile(profile)
+        authorization.check_target(target, profile_commands)
+        move = Commands.absolute_move(encode_smc25_position(target))
+        go = Commands.go()
+        with self._operation():
+            if not self.homed:
+                raise TrackError(6509, "establish home in this session before a run move")
+            with self._state_lock:
+                self._staged_move = None
+            self._begin((move, go, *profile_commands), authorization)
+            if self._profile() != profile:
+                self._set_profile(profile, authorization)
+            start = self._position()
+            if start == target:
+                with self._state_lock:
+                    self.last_position = start
+                return TrackMotion(Smc25PollCode.NORMAL, start, 0)
+            self._exchange(move, authorization=authorization)
+            self._check_poll(self._poll())
+            result = self._move(
+                go, abs(target - start) / profile.base, authorization, target=target,
+                start_position=start, direction="+" if target > start else "-", max_speed=profile.max_speed,
+            )
+            if result.position != target:
+                self._invalidate_reference()
+                raise TrackError(6509, f"move ended at VP {result.position}, expected {target}")
             return result
 
     def _check_poll(self, poll: Smc25PollCode) -> None:

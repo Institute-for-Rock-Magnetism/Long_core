@@ -51,6 +51,17 @@ class DatabaseWorkflowTests(unittest.TestCase):
             settings=self.ui_settings,
         )
         self.session = self.window.database_session
+        # The IRM database is reached only by signing in; tests sign in to a
+        # stand-in (marked simulated, so nothing is written to the lab database).
+        self.stand_in = lambda: open_simulated()
+        prompt = lambda *_a: Credentials("tester", "pw", False)
+        for target in ("long_core_gui.ui.pages.ask_credentials", "long_core_gui.ui.database_page.ask_credentials"):
+            patcher = patch(target, return_value=prompt)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch("long_core_gui.ui.database_session.open_odbc", side_effect=lambda *_a, **_k: self.stand_in())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.queue: QueuePage = self.window.pages["Queue"]
         self.db_page: DatabasePage = self.window.pages["Database"]
         self.window.show_page("Queue")
@@ -82,8 +93,8 @@ class DatabaseWorkflowTests(unittest.TestCase):
 
     def test_queue_connect_choose_user_filter_and_add_from_database(self):
         self.connect()
-        self.assertEqual(self.queue.db_chip.text(), "Practice database")
-        self.assertEqual(self.db_page.connection_chip.text(), "Practice database")
+        self.assertEqual(self.queue.db_chip.text(), "Test database")
+        self.assertEqual(self.db_page.connection_chip.text(), "Test database")
         users = [self.queue.user_picker.itemText(i) for i in range(self.queue.user_picker.count())]
         self.assertEqual(users, ["demo", "demo_student", "teaching"])
 
@@ -116,8 +127,7 @@ class DatabaseWorkflowTests(unittest.TestCase):
         self.queue.specimen_filter.clear()
         self.queue.measurement.setCurrentText("Magnetic Moment")
         self.queue.mode.setCurrentText("Discrete")
-        self.queue.positions.setText("0, 10")
-        self.assertIn("2 positions (0–10 mm)", self.queue.step_preview.text())
+        self.assertIn("at its cup centre", self.queue.step_preview.text())
 
         self.queue.specimen_table.selectAll()
         self.assertEqual(self.queue.add_specimens_button.text(), "Add 2 to queue")
@@ -126,16 +136,17 @@ class DatabaseWorkflowTests(unittest.TestCase):
         steps = self.window.queue_steps
         self.assertEqual([s.sample.sample_id for s in steps], ["BX-101", "BX-102"])
         self.assertEqual((steps[0].sample.azimuth_deg, steps[0].sample.mass_g, steps[0].sample.owner), (125.0, 23.4, "demo"))
-        self.assertEqual(steps[0].discrete.positions_mm, (0.0, 10.0))
+        self.assertEqual(steps[0].discrete.positions_mm, (0.0,))
+        self.assertEqual([s.holder for s in steps], [1, 2])
 
         # Queue table shows Source ("Database" + icon), Owner, compact step, and sample tooltip.
         self.assertEqual(self.queue.table.rowCount(), 2)
-        self.assertEqual(self.queue.table.item(0, 1).text(), "BX-101")
-        self.assertEqual(self.queue.table.item(0, 2).text(), "Database")
-        self.assertFalse(self.queue.table.item(0, 2).icon().isNull())
-        self.assertEqual(self.queue.table.item(0, 3).text(), "demo")
-        self.assertIn("Moment", self.queue.table.item(0, 4).text())
-        tip = self.queue.table.item(0, 1).toolTip()
+        self.assertEqual(self.queue.table.item(0, 2).text(), "BX-101")
+        self.assertEqual(self.queue.table.item(0, 3).text(), "Database")
+        self.assertFalse(self.queue.table.item(0, 3).icon().isNull())
+        self.assertEqual(self.queue.table.item(0, 4).text(), "demo")
+        self.assertIn("Moment", self.queue.table.item(0, 5).text())
+        tip = self.queue.table.item(0, 2).toolTip()
         self.assertIn("125° / 30°", tip)
         self.assertIn("23.4 g", tip)
         self.assertIn("2.2 cm", tip)
@@ -152,11 +163,11 @@ class DatabaseWorkflowTests(unittest.TestCase):
 
         # Matching typed ID reports match live and fills database details on add.
         self.queue.sample_id.setText("LC-A02")
-        self.assertIn("Found in the database", self.queue.manual_match_label.text())
+        self.assertIn("Found in demo's specimens", self.queue.manual_match_label.text())
         self.queue.add_step()
         first = self.window.queue_steps[0].sample
         self.assertEqual((first.length_cm, first.collection, first.owner), (148.5, "LAKE-A", "demo"))
-        self.assertEqual(self.queue.table.item(0, 2).text(), "Database")
+        self.assertEqual(self.queue.table.item(0, 3).text(), "Database")
 
         # Unknown typed ID says no database details and adds as Manual.
         self.queue.sample_id.setText("MANUAL-99")
@@ -164,22 +175,22 @@ class DatabaseWorkflowTests(unittest.TestCase):
         self.queue.add_step()
         second = self.window.queue_steps[1].sample
         self.assertIsNone(second.owner)
-        self.assertEqual(self.queue.table.item(1, 2).text(), "Manual")
-        self.assertEqual(self.queue.table.item(1, 3).text(), "—")
+        self.assertEqual(self.queue.table.item(1, 3).text(), "Manual")
+        self.assertEqual(self.queue.table.item(1, 4).text(), "—")
 
         # Add BX-101 while disconnected, then reconnect and Fill from database.
         self.queue.disconnect_database()
         self.queue.sample_id.setText("BX-101")
         self.queue.add_step()
         self.assertIsNone(self.window.queue_steps[2].sample.owner)
-        self.assertEqual(self.queue.table.item(2, 2).text(), "Manual")
+        self.assertEqual(self.queue.table.item(2, 3).text(), "Manual")
 
         self.connect()
         self.choose("demo")
         self.queue.fill_queue_details()
         filled = self.window.queue_steps[2].sample
         self.assertEqual((filled.mass_g, filled.collection, filled.owner), (23.4, "FLOW-1", "demo"))
-        self.assertEqual(self.queue.table.item(2, 2).text(), "Database")
+        self.assertEqual(self.queue.table.item(2, 3).text(), "Database")
         self.assertIn("Filled details for 1", self.queue.db_status.text())
 
     def test_specimen_formatting_warnings_and_detail_pane(self):
@@ -188,10 +199,9 @@ class DatabaseWorkflowTests(unittest.TestCase):
             ("NEG-1", "Negative mass sample", 2.0, "BAD", None, None, None, None, -0.01, 10.0, "demo"),
             ("PH-1", "Placeholder mass sample", 2.2, "PLACE", 90.0, 10.0, None, None, 1000.0, 10.6, "demo"),
         )
-        practice_db = open_simulated(None, users=("demo",), specimens=custom_specimens)
-        with patch("long_core_gui.ui.database_session.open_simulated", return_value=practice_db):
-            self.connect()
-            self.choose("demo")
+        self.stand_in = lambda: open_simulated(None, users=("demo",), specimens=custom_specimens)
+        self.connect()
+        self.choose("demo")
 
         rows_by_id = {self.queue.specimen_table.item(r, 0).text(): r for r in range(self.queue.specimen_table.rowCount())}
         tiny_row = rows_by_id["TINY-1"]
@@ -237,7 +247,6 @@ class DatabaseWorkflowTests(unittest.TestCase):
         self.assertEqual(len(self.window.queue_steps), 2)
 
         self.queue.mode.setCurrentText("Discrete")
-        self.queue.positions.setText("0, 10, 20, 30, 40, 50")
         self.queue.value.setValue(20.0)
         self.queue.order.setCurrentText(TreatmentOrder.AFTER_MEASUREMENT.value)
         self.queue.table.selectRow(0)
@@ -249,7 +258,7 @@ class DatabaseWorkflowTests(unittest.TestCase):
         self.assertEqual(first.sample.mass_g, 23.4)
         self.assertEqual(first.treatment_value, 20.0)
         self.assertEqual(first.treatment_order, TreatmentOrder.AFTER_MEASUREMENT)
-        self.assertEqual(first.discrete.positions_mm, (0.0, 10.0, 20.0, 30.0, 40.0, 50.0))
+        self.assertEqual(first.discrete.positions_mm, (0.0,))
         self.assertEqual(second.treatment_value, 0.0)
 
     def sign_in(self, page, login="demo", password="pw-1", remember=True, opened=None, error=None):
@@ -273,16 +282,13 @@ class DatabaseWorkflowTests(unittest.TestCase):
             return Credentials(login, password, remember) if login is not None else None
 
         with patch(f"{module}.ask_credentials", return_value=prompt),                 patch("long_core_gui.ui.database_session.open_odbc", side_effect=fake_open):
-            if page is self.queue:
-                self.queue.db_source.setCurrentIndex(self.queue.db_source.findData("live"))
-            else:
-                self.db_page.source.set_value("live")
             page.connect_database()
             pump_until(lambda: not self.session.busy)
         return seen, asked
 
     def test_each_person_signs_in_with_their_own_login(self):
-        self.assertEqual(self.queue.connect_button.text(), "Connect")
+        self.assertEqual(self.queue.connect_button.text(), "Sign in...")
+        self.assertFalse(hasattr(self.queue, "db_source"))  # no practice database to pick
         opened, asked = self.sign_in(self.queue, "demo_student", "s3cret")
         self.assertEqual(opened, [("demo_student", "s3cret")])
         self.assertTrue(self.session.connected)

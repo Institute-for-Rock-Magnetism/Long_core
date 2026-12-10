@@ -55,7 +55,6 @@ class RunPageTwinTests(unittest.TestCase):
         queue = self.window.pages["Queue"]
         queue.sample_id.setText("CORE-01")
         queue.mode.setCurrentText(MeasurementMode.DISCRETE.value)
-        queue.positions.setText("0, 10, 20")
         queue.add_step()
 
     def test_run_page_has_twin_above_resizable_plan(self):
@@ -91,7 +90,10 @@ class RunPageTwinTests(unittest.TestCase):
         if self.window.engine.active:
             selections = run.actions.extraSelections()
             self.assertGreaterEqual(selections[0].cursor.blockNumber(), 0)
-            run.twin.refresh()
+        # Homing Never still homes once before the run (start_run's pre-run homing),
+        # so the summary names the sample once the run reaches it.
+        pump_until(lambda: run.twin.refresh() or "CORE-01" in run.twin.summary.text() or not self.window.engine.active)
+        if self.window.engine.active:
             self.assertIn("CORE-01", run.twin.summary.text())
         pump_until(lambda: not self.window.engine.active)
         self.assertEqual(run.actions.extraSelections(), [])

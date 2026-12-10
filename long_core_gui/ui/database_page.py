@@ -14,24 +14,25 @@ from typing import TYPE_CHECKING, Any
 
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QTableWidget, QVBoxLayout, QWidget,
 )
 
 from ..infrastructure.config import IrmDatabaseSettings
 from ..infrastructure.irm_database import REM_PROP_COLUMNS, IrmDatabase, Specimen
 from ..services.irm_database import DatabaseLog, RemPropRow, rem_prop_rows
 from .database_login import ask_credentials
-from .database_session import LIVE, SIMULATED
 from .dock_layout import LAYOUT_VERSION, DockArea, settings_for
 from .widgets import (
     DockPanelBody,
     PageHeader,
-    SegmentedControl,
     button,
     chip,
+    TableFill,
     configure_table,
+    make_table_adjustable,
     mono_table_item,
+    table_item,
     notice,
     panels_button,
     polish_dock_tabs,
@@ -113,8 +114,14 @@ class DatabasePage(QWidget):
 
     RESULT_COLUMNS = (
         "Status", "Specimen", "Owner", "Date", "Time", "Type", "Treatment",
-        "Moment", "Dec", "Inc", "J", "N", "Position (mm)",
+        "Moment (Am²)", "Dec (°)", "Inc (°)", "J", "N", "Position (cm)",
     )
+    RESULT_TOOLTIPS = {
+        6: "Treatment: peak AF in mT or furnace temperature in °C",
+        7: "Moment in Am²",
+        10: "Moment normalised by mass (Am²/kg) or by volume (A/m)",
+        11: "Number of readings averaged",
+    }
     COMPACT_WINDOW_WIDTH = 1240
 
     def __init__(self, window: "MainWindow") -> None:
@@ -132,7 +139,7 @@ class DatabasePage(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(10)
 
-        ui_settings = settings_for(window)
+        ui_settings = self._ui_settings = settings_for(window)
         has_saved_layout = ui_settings is not None and ui_settings.value("layouts/database/state") is not None
         self.dock_area = DockArea("database", ui_settings, self)
         self.results_panel = self._results_view()
@@ -155,20 +162,16 @@ class DatabasePage(QWidget):
             "IRM database",
             "Connection settings, result logging and write history. Pick specimens on the Queue page.",
         )
-        self.source = SegmentedControl([(SIMULATED, "Simulated"), (LIVE, "IRM database")], self.session.source)
-        self.source.setToolTip("Simulated: a built-in practice database. IRM database: the lab database over ODBC.")
-        self.source.on_change(self.session.set_source)
         self.settings_button = button("Connection settings...", "tertiary")
         self.settings_button.clicked.connect(self.edit_settings)
         self.panels_button = panels_button(self.dock_area)
-        self.connect_button = button("Connect", "primary")
+        self.connect_button = button("Sign in...", "primary", tooltip="Sign in to the IRM lab database with your own user name and password")
         self.connect_button.clicked.connect(self.connect_database)
-        self.disconnect_button = button("Disconnect")
+        self.disconnect_button = button("Sign out")
         self.disconnect_button.clicked.connect(self.disconnect_database)
         for control in (
             self.settings_button,
             self.panels_button,
-            self.source,
             self.disconnect_button,
             self.connect_button,
         ):
@@ -180,7 +183,7 @@ class DatabasePage(QWidget):
 
         status_row = QHBoxLayout()
         status_row.setSpacing(8)
-        self.message = QLabel("OFFLINE - Connect to load users and log results.")
+        self.message = QLabel("OFFLINE - Sign in to the IRM database to log results.")
         self.message.setObjectName("statusLine")
         self.message.setWordWrap(True)
         self.open_queue_button = button("Pick specimens on Queue page", "tertiary")
@@ -214,10 +217,13 @@ class DatabasePage(QWidget):
         panel.body.addWidget(self.block_notice)
         self.result_table = QTableWidget(0, len(self.RESULT_COLUMNS))
         self.result_table.setHorizontalHeaderLabels(list(self.RESULT_COLUMNS))
-        configure_table(self.result_table, row_height=30, empty_text="Choose a run with sample measurements.")
-        header = self.result_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setStretchLastSection(True)
+        configure_table(self.result_table, row_height=28, empty_text="Choose a run with sample measurements.")
+        make_table_adjustable(
+            self.result_table, "database_results", self._ui_settings, sortable=True,
+            widths={0: 70, 1: 100, 2: 80, 3: 100, 4: 82, 5: 64, 6: 84, 7: 110, 8: 70, 9: 70, 10: 100, 11: 40},
+        )
+        for col, tip in self.RESULT_TOOLTIPS.items():
+            self.result_table.horizontalHeaderItem(col).setToolTip(tip)
         panel.body.addWidget(self.result_table, 1)
         panel.body.addWidget(_muted(
             "One row per specimen measurement and position: the readings are averaged, Dec and Inc are geographic "
@@ -242,10 +248,11 @@ class DatabasePage(QWidget):
         panel = DockPanelBody(margins=10, spacing=8)
         self.history_table = QTableWidget(0, 5)
         self.history_table.setHorizontalHeaderLabels(["Time", "Run", "Rows", "Target", "Result"])
-        configure_table(self.history_table, row_height=30, empty_text="Nothing has been written yet.")
-        header = self.history_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setStretchLastSection(True)
+        configure_table(self.history_table, row_height=28, empty_text="Nothing has been written yet.")
+        make_table_adjustable(
+            self.history_table, "database_history", self._ui_settings, sortable=True,
+            widths={0: 150, 1: 90, 2: 60, 3: 220},
+        )
         panel.body.addWidget(self.history_table, 1)
         return panel
 
@@ -344,14 +351,10 @@ class DatabasePage(QWidget):
     def refresh(self) -> None:
         connected = self.session.connected
         busy = self.session.busy
-        self.connect_button.setText("Sign in..." if self.source.value() == LIVE else "Connect")
         self.connect_button.setVisible(not connected)
         self.connect_button.setEnabled(not busy)
-        self.disconnect_button.setText("Sign out" if connected and not self.session.is_simulated else "Disconnect")
         self.disconnect_button.setVisible(connected)
         self.disconnect_button.setEnabled(not busy)
-        self.source.set_value(self.session.source)
-        self.source.setEnabled(not connected and not busy)
         self.settings_button.setEnabled(not busy)
 
         chip_text, chip_tone = self.session.connection_chip_state()
@@ -362,7 +365,7 @@ class DatabasePage(QWidget):
             "accent" if self.session.user else "neutral",
         )
         if self.session.database is not None and self.session.database.simulated:
-            set_chip(self.writes_chip, "Practice writes", "neutral")
+            set_chip(self.writes_chip, "Test writes", "neutral")
         elif self.settings.writes_enabled:
             set_chip(self.writes_chip, "Writing results allowed", "warning")
         else:
@@ -401,7 +404,7 @@ class DatabasePage(QWidget):
 
     def connect_database(self) -> None:
         self._local_status = None
-        self.session.connect(self.source.value(), credentials_prompt=ask_credentials(self))
+        self.session.connect(credentials_prompt=ask_credentials(self))
 
     def disconnect_database(self) -> None:
         self._local_status = None
@@ -450,6 +453,11 @@ class DatabasePage(QWidget):
                 self._local_status = (f"ERROR - Could not prepare rows for this run: {exc}", "error")
         written = self.log.written_keys(self._target())
         table = self.result_table
+        with TableFill(table):
+            self._fill_result_rows(table, written)
+        self._update_write_actions()
+
+    def _fill_result_rows(self, table: QTableWidget, written) -> None:
         table.setRowCount(len(self.rows))
         for row, item in enumerate(self.rows):
             v = item.values
@@ -462,9 +470,8 @@ class DatabasePage(QWidget):
                 _number(v.get("J (Am2/kg or A/m)"), 4), str(v.get("N meas") or ""), _number(v.get("Meas position")),
             )
             for col, text in enumerate(cells):
-                cell = mono_table_item(text, align_right=True) if col >= 6 else QTableWidgetItem(text)
+                cell = mono_table_item(text, align_right=True) if col >= 6 else table_item(text, tooltip=text)
                 table.setItem(row, col, cell)
-        self._update_write_actions()
 
     def _new_rows(self) -> list[RemPropRow]:
         written = self.log.written_keys(self._target())
@@ -474,7 +481,7 @@ class DatabasePage(QWidget):
         """Why the Write button is unavailable, in words; empty when writing is possible."""
         run = self._run()
         if not self.connected:
-            return "Connect to a database to write results."
+            return "Sign in to the IRM database to write results."
         if run is None or not self.rows:
             return "Choose a run with sample measurements."
         if not self._new_rows():
@@ -598,6 +605,11 @@ class DatabasePage(QWidget):
     def _fill_history(self) -> None:
         entries = list(reversed(self.log.entries))
         table = self.history_table
+        with TableFill(table):
+            self._fill_history_rows(table, entries)
+
+    @staticmethod
+    def _fill_history_rows(table: QTableWidget, entries: list[dict]) -> None:
         table.setRowCount(len(entries))
         for row, entry in enumerate(entries):
             cells = (
@@ -608,4 +620,5 @@ class DatabasePage(QWidget):
                 "Written" if entry.get("ok") else f"Failed: {entry.get('error', '')}",
             )
             for col, text in enumerate(cells):
-                table.setItem(row, col, QTableWidgetItem(text))
+                cell = mono_table_item(text, align_right=True) if col == 2 else table_item(text, tooltip=text)
+                table.setItem(row, col, cell)

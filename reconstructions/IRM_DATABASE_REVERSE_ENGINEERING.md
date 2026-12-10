@@ -61,7 +61,9 @@ live in the local `irmdb` ODBC data source and are not recorded here.
 - `long_core_gui/infrastructure/irm_database.py`: the two recovered queries
   (parameterised instead of concatenated), name-based matching of the
   `IRM_Specimens.*` columns, the `rem_prop` column list, ODBC connection
-  (`pyodbc`, optional) and a SQLite practice database with the same tables.
+  (`pyodbc`, optional) and a SQLite stand-in with the same tables. The app
+  signs in to the IRM database only; the stand-in is used by tests and
+  previews so they never reach the lab database.
 - `long_core_gui/services/irm_database.py`: specimen to queue sample, Limit
   Specimen and Limit Batch ID filters, Update len/area, one `rem_prop` row per
   sample measurement and position, and a local log that prevents double writes.

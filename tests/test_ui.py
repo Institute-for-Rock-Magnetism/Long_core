@@ -53,7 +53,6 @@ class DesktopWorkflowTests(unittest.TestCase):
         queue = self.window.pages["Queue"]
         queue.sample_id.setText("CORE-01")
         queue.mode.setCurrentText(MeasurementMode.DISCRETE.value)
-        queue.positions.setText("0, 10, 20")
         queue.add_step()
 
     def test_queue_preview_execution_history_and_export(self):
@@ -65,14 +64,15 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.window.start_run()
         self.assertFalse(self.window.pages["Queue"].isEnabled())
         pump_until(lambda: not self.window.engine.active)
-        self.assertEqual(len(self.window.results), 12)
-        self.assertEqual(len(self.repo.list_runs()[0]["results"]), 12)
+        # LabVIEW order: Bkgnd #1, each cup once at its centre, then Bkgnd #2.
+        self.assertEqual([r["daq_type"] for r in self.window.results], ["Background", "Sample", "Background"])
+        self.assertEqual(len(self.repo.list_runs()[0]["results"]), 3)
         self.assertEqual(self.repo.list_runs()[0]["state"], "Completed")
         self.assertEqual(run.progress.value(), 100)
         self.assertTrue(self.window.pages["Queue"].isEnabled())
         data = self.window.pages["Run data"]
         data.run.setCurrentIndex(1)
-        self.assertEqual(data.table.rowCount(), 12)
+        self.assertEqual(data.table.rowCount(), 3)
         output = Path(self.temp.name)/"export.csv"
         self.repo.export_results(output, data.records)
         self.assertIn("CORE-01", output.read_text())
@@ -370,15 +370,21 @@ class DesktopWorkflowTests(unittest.TestCase):
                 APP.processEvents()
                 self.assertFalse(self.window.grab().isNull(), f"failed to render {name} at {size}")
 
-    def test_home_next_step_and_logs_append_filter_and_clear_view(self):
+    def test_home_workflow_rows_and_logs_append_filter_and_clear_view(self):
         home = self.window.pages["Overview"]
         self.window.show_page("Overview")
-        primary = [b for b in home._next_buttons.values() if b.property("kind") == "primary"]
-        self.assertEqual([b.text() for b in primary], ["Add samples"])
+        self.assertEqual(home.header.title.text(), "Home")
+        self.assertEqual(home.queue_row.chip.text(), "Tray 0 of 8")
+        self.assertIn("Empty", home.queue_row.status.text())
+        # The one filled button on Home is Move; it needs a target first.
+        primary = [b for b in home.findChildren(type(home.move_button)) if b.property("kind") == "primary"]
+        self.assertEqual(primary, [home.move_button])
+        self.assertFalse(home.move_button.isEnabled())
         self.add_recipe()
-        primary = [b for b in home._next_buttons.values() if b.property("kind") == "primary"]
-        self.assertEqual([b.text() for b in primary], ["Open run console"])
-        self.assertEqual(home.activity.item(0).text()[-len("Added CORE-01 to the queue"):], "Added CORE-01 to the queue")
+        self.assertEqual(home.queue_row.chip.text(), "Tray 1 of 8")
+        self.assertIn("Ready: 1 cup", home.run_row.status.text())
+        home.queue_row.action.click()
+        self.assertIs(self.window.stack.currentWidget(), self.window.pages["Queue"])
 
         logs = self.window.pages["Logs"]
         self.window.show_page("Logs")

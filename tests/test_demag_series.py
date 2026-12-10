@@ -223,6 +223,7 @@ def test_many_readings_build_quickly():
 
 
 def test_simulated_run_end_to_end_matches_rem_prop_rows():
+    from long_core_gui.domain.twin import TrackGeometry
     from test_run_engine import pump_until
     from long_core_gui.services.run_engine import RunEngine
 
@@ -237,18 +238,24 @@ def test_simulated_run_end_to_end_matches_rem_prop_rows():
     series = build_series(records, {engine.run_id: plan})
     assert list(series) == ["UC-1", "UC-2"]
     uc1 = series["UC-1"]
-    assert uc1.mode == "Discrete" and [p.position_mm for p in uc1.positions] == [0.0, 20.0]
+    # A discrete sample off the tray is read once, at the holder 1 centre (5 cm on the default tray);
+    # the step's own positions_mm have no LabVIEW counterpart and are not used.
+    holder_1_mm = TrackGeometry().holder_center_cm(1) * 10
+    assert uc1.mode == "Discrete" and [p.position_mm for p in uc1.positions] == [holder_1_mm]
     assert [s.treatment.label for s in uc1.positions[0].steps] == ["NRM", "AF 20 mT"]
     assert all(uc1.frame_available(frame) for frame in (SPECIMEN, GEOGRAPHIC, TILT_CORRECTED))
     assert series["UC-2"].frame_reason(GEOGRAPHIC) == NO_ORIENTATION
     rows = rem_prop_rows({"run_id": engine.run_id, "plan": plan.to_dict()}, records, IrmDatabaseSettings())
     built = {(s.run_id, s.sequence, p.position_mm, sid): s
              for sid, ser in series.items() for p in ser.positions for s in p.steps}
-    assert len(rows) == len(built) == 5
+    assert len(rows) == len(built) == 3
     for row in rows:
         values = row.values
-        match = built[(engine.run_id, int(row.key.split(":")[2]), values["Meas position"], values["SpecID"])]
-        assert (match.specimen.x, match.specimen.y, match.specimen.z) == pytest.approx((values["Mx"], values["My"], values["Mz"]))
+        # The database is SI: positions in cm, moments in Am2 (1 emu = 1e-3 Am2).
+        position_mm = None if values["Meas position"] is None else values["Meas position"] * 10.0
+        match = built[(engine.run_id, int(row.key.split(":")[2]), position_mm, values["SpecID"])]
+        assert (match.specimen.x * 1e-3, match.specimen.y * 1e-3, match.specimen.z * 1e-3) == pytest.approx(
+            (values["Mx"], values["My"], values["Mz"]))
         assert match.n == values["N meas"]
         assert match.treatment.value == values["Tmax or AF max"]
         direction = match.geographic or match.specimen

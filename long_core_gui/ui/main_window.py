@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
+from functools import partial
+from uuid import uuid4
 import logging
 from pathlib import Path
 
@@ -13,9 +16,18 @@ from PySide6.QtWidgets import (
     QStackedWidget, QStatusBar, QVBoxLayout, QWidget,
 )
 
-from ..domain import Action, ActionBuilder, HomingPolicy, QueuePlan, QueueStep
+from ..services import run_processing
+from ..services.dat_writer import treatment_columns, write_dat
+from ..domain import Action, ActionBuilder, ActionOpcode, DomainValidationError, HomingPolicy, MoveTarget, QueuePlan, QueueStep
+from ..domain.tray import TrayTarget, TrayTargetKind, is_tray_run, tray_steps
+from ..domain.track_setup import missing_setup
+from ..domain.travel import check_run_travel
+from ..domain.twin import StationKind, TrackGeometry
 from ..infrastructure import ApplicationConfig
 from ..services.run_engine import RunEngine
+from ..services import hardware_run as hw
+from ..services.hardware_engine import HardwareRunWorker, OperatorRequest
+from .hardware_run_dialogs import OfflinePauseDialog, RunConfirmationDialog, TreatmentConfirmationDialog
 from ..services.storage import WorkspaceRepository
 from ..services.twin_feed import InstrumentStateStore
 from .data_page import DataPage
@@ -25,7 +37,8 @@ from .icons import nav_icon
 from .theme import DARK_THEME, LIGHT_THEME, apply_theme, load_saved_theme, save_theme, style_token
 from .widgets import GlassCanvas, HeaderUpdateButton, set_dynamic_property
 from .commissioning import CommissioningPage
-from .motor_test import MotorTestPage
+from .motor_test import SPEEDS, MotorTestPage
+from .track_setup import TrackSetupPage
 from .pages import InstrumentsPage, LogsPage, OverviewPage, QueuePage, RunPage
 from .results_page import ResultsPage
 from .twin import InstrumentTwinPage
@@ -60,6 +73,12 @@ class MainWindow(QMainWindow):
         self.engine.failed.connect(self._on_failure)
         self.engine.finished.connect(self._on_finished)
         self.engine.checkpoint.connect(self._checkpoint)
+        # Homing and click-to-move run on their own engine so they never touch
+        # the Run page, run records or results.
+        self.motion = RunEngine(self, self.instrument_state, config.simulation_speed)
+        self._motion_job = ""
+        self.motion.failed.connect(lambda message: self.log_event(f"Track motion failed: {message}", logging.ERROR))
+        self.motion.finished.connect(self._on_motion_finished)
         self.setWindowTitle("Long Core Control")
         icon_path = Path(__file__).resolve().parent / "assets" / "long-core-control.png"
         if icon_path.exists():
@@ -77,6 +96,8 @@ class MainWindow(QMainWindow):
         ("Measure", ("Overview", "Queue", "Run", "Twin", "Plots", "Run data", "Database")),
         ("Instrument", ("Instruments", "Commissioning", "Motor test", "Logs")),
     )
+    # Pages reached from another page; its sidebar button stays lit (the sidebar has no room at 700 px).
+    NAV_PARENT = {"Track setup": "Motor test"}
     NAV_LABELS = {"Overview": "Home", "Plots": "Results", "Motor test": "Motor"}
 
     def _build_ui(self) -> None:
@@ -101,10 +122,11 @@ class MainWindow(QMainWindow):
             "Overview": OverviewPage(self), "Queue": QueuePage(self), "Run": RunPage(self),
             "Twin": InstrumentTwinPage(self), "Plots": ResultsPage(self), "Run data": DataPage(self), "Database": None,
             "Instruments": InstrumentsPage(self), "Commissioning": CommissioningPage(self), "Motor test": MotorTestPage(self),
-            "Logs": LogsPage(self),
+            "Track setup": None, "Logs": LogsPage(self),
         }
         # Built after the Queue page: new database steps use its Add a step form.
         self.pages["Database"] = DatabasePage(self)
+        self.pages["Track setup"] = TrackSetupPage(self)
         self.nav_buttons: dict[str, QPushButton] = {}
         for index, (section, names) in enumerate(self.NAV_SECTIONS):
             if index:
@@ -119,6 +141,8 @@ class MainWindow(QMainWindow):
                 control.setIconSize(QSize(18, 18))
                 control.clicked.connect(lambda checked=False, target=name: self.show_page(target))
                 nav.addWidget(control); self.nav_buttons[name] = control; self.stack.addWidget(self.pages[name])
+        for name in self.NAV_PARENT:
+            self.stack.addWidget(self.pages[name])
         nav.addStretch()
 
         safety_card = QFrame(); safety_card.setObjectName("sidebarSafety")
@@ -176,6 +200,9 @@ class MainWindow(QMainWindow):
                     action.setShortcut(QKeySequence(f"Ctrl+{position}"))
                 elif position == 10:
                     action.setShortcut(QKeySequence("Ctrl+0"))
+                for child, parent in self.NAV_PARENT.items():
+                    if parent == name:
+                        go_menu.addAction(child, lambda n=child: self.show_page(n))
 
         help_menu = bar.addMenu("&Help")
         help_menu.addAction("Motor test guide", lambda: self._open_doc("MOTOR_TEST_GUIDE.md"))
@@ -286,9 +313,10 @@ class MainWindow(QMainWindow):
         elif name != "Motor test" and self.pages["Motor test"].busy:
             name = "Motor test"
         self.stack.setCurrentWidget(self.pages[name])
+        lit = self.NAV_PARENT.get(name, name)
         for page_name, control in self.nav_buttons.items():
-            control.setChecked(page_name == name)
-            if page_name != name and (control.hasFocus() or self.focusWidget() is control):
+            control.setChecked(page_name == lit)
+            if page_name != lit and (control.hasFocus() or self.focusWidget() is control):
                 control.clearFocus()  # the old page's button would keep a focus outline
         refresh = getattr(self.pages[name], "refresh", None)
         if refresh: refresh()
@@ -335,22 +363,128 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.log_event(f"Could not save workspace: {exc}", logging.ERROR)
 
+    # ---------------------------------------------------------------- runs
+
+    def run_steps(self) -> tuple[QueueStep, ...]:
+        """Queue steps the next run takes.
+
+        With any holder set this is a tray run: only the steps on the tray, in
+        holder order; the others stay queued for a later run. Otherwise every
+        queue step runs as before.
+        """
+        steps = tuple(self.queue_steps)
+        return tray_steps(steps) if is_tray_run(steps) else steps
+
+    def build_run_actions(self) -> tuple[Action, ...]:
+        """The action list start_run would execute now, pre-run homing included.
+
+        Raises DomainValidationError with a plain message when the run cannot
+        be built (duplicate holders, too many specimens, Magnetic
+        Susceptibility, ...). Returns () for an empty queue.
+        """
+        steps = self.run_steps()
+        if not steps:
+            return ()
+        geometry = self.config.track_geometry
+        settings = self.config.measurement
+        if settings.tray_corrected and self.tray_scan() is None:
+            raise DomainValidationError({"tray_corrected": (
+                f"Tray Corrected is on, but the {self.config.active_tray} has no empty-tray scan yet; "
+                "run a tray scan on the Home page first, or turn Tray Corrected off"
+            )})
+        actions = ActionBuilder().build(QueuePlan(steps, self.homing), geometry, settings)
+        if not self._homes_first(actions):
+            actions = self._homing_actions("pre-run home") + actions
+        # Refuse targets beyond the limit switches before anything moves.
+        check_run_travel(actions, geometry)
+        return actions
+
+    def set_measurement_settings(self, settings) -> None:
+        """Save the LabVIEW Measurement Parameters switches (Home page)."""
+        if settings == self.config.measurement:
+            return
+        self.config = replace(self.config, measurement=settings)
+        self._persist()
+        self.log_event(
+            f"Measurement: {settings.daqs_to_average} DAQ(s) per position, drift corrected "
+            f"{'on' if settings.drift_corrected else 'off'}, tray corrected {'on' if settings.tray_corrected else 'off'}, "
+            f"strip leader/trailer {'on' if settings.strip_leader_trailer else 'off'}"
+        )
+
+    def set_squid_reading_sign(self, sign: int) -> None:
+        """The operator's choice of SQUID reading sign for runs on the instrument (+1, -1, or 0 not set)."""
+        if sign == self.config.squid_run.reading_sign:
+            return
+        self.config = replace(self.config, squid_run=replace(self.config.squid_run, reading_sign=sign))
+        self._persist()
+        self.log_event(f"SQUID reading sign for instrument runs: {'not set' if sign == 0 else f'{sign:+d}'}")
+
+    def tray_scan(self):
+        """The latest empty-tray scan of the active tray, or None (LabVIEW NRM Tray #n)."""
+        library = getattr(self, "_tray_scans", None)
+        if library is None:
+            try:
+                library = self.repository.load_tray_scans()
+            except (OSError, ValueError) as exc:
+                self.log_event(f"Cannot read the tray scans: {exc}", logging.ERROR)
+                return None
+            self._tray_scans = library
+        return library.latest(self.config.active_tray)
+
+    def hardware_run_blockers(self, steps: tuple[QueueStep, ...] | None = None) -> tuple[str, ...]:
+        """Set Up values (LabVIEW names) still placeholders that a run on the instrument needs."""
+        steps = self.run_steps() if steps is None else steps
+        return missing_setup(self.config.track_geometry, tray=is_tray_run(steps))
+
+    @staticmethod
+    def _homes_first(actions: tuple[Action, ...]) -> bool:
+        return bool(actions) and actions[0].opcode is ActionOpcode.MOVE and actions[0].move_target is MoveTarget.HOME
+
+    @staticmethod
+    def _homing_actions(purpose: str = "home track", velocity_cm_s: float | None = None) -> tuple[Action, ...]:
+        """The homing routine: one MOVE Home (Looking for Home Switch, then Move Done)."""
+        parameters = {} if velocity_cm_s is None else {"velocity_cm_s": velocity_cm_s}
+        return (Action(ActionOpcode.MOVE, purpose=purpose, move_target=MoveTarget.HOME, parameters=parameters),)
+
     def start_run(self) -> None:
         if not self.queue_steps or self.engine.active: return
+        if self.motion.active:
+            QMessageBox.information(self, "Track moving", "Wait for the track to stop before starting a run."); return
         if not self.config.simulation_mode:
-            QMessageBox.warning(self, "Hardware execution unavailable", "Live execution requires verified instrument adapters. Enable simulation to run a queue.")
+            missing = self.hardware_run_blockers()
+            text = "Live execution requires verified instrument adapters. Enable simulation to run a queue."
+            if missing:
+                text += ("\n\nThese Set Up values are still placeholders; measure or enter them on the Track setup "
+                         "and Motor pages first:\n- " + "\n- ".join(missing))
+            QMessageBox.warning(self, "Hardware execution unavailable", text)
             return
         run_page: RunPage = self.pages["Run"]
         self.homing = HomingPolicy(run_page.homing.currentText())
+        steps = self.run_steps()
         try:
-            actions = ActionBuilder().build(QueuePlan(tuple(self.queue_steps), self.homing))
+            # Runs are simulated in every mode, so the pre-run homing is simulated too.
+            actions = self.build_run_actions()
         except Exception as exc:
             QMessageBox.warning(self, "Cannot build run", str(exc)); return
         run_page.actions.setPlainText("\n".join(self._format_action(index, action) for index, action in enumerate(actions, 1)))
-        self.log_event(f"Built {len(actions)} actions for {len(self.queue_steps)} queue step(s)")
+        if is_tray_run(steps):
+            holders = ", ".join(str(step.holder) for step in steps)
+            waiting = len(self.queue_steps) - len(steps)
+            self.log_event(f"Tray run: {len(steps)} specimen(s) in holders {holders}"
+                           + (f"; {waiting} step(s) stay queued for a later run" if waiting else ""))
+            if not self.config.track_geometry.holders_calibrated:
+                self.log_event("Holder positions are placeholders until the tray's Center Offset and "
+                               "Center Separation are measured and saved", logging.WARNING)
+        self.log_event(f"Built {len(actions)} actions for {len(steps)} queue step(s)")
         run_page.progress.setValue(0)
+        self._run_steps = {step.sample.sample_id: (number, step) for number, step in enumerate(steps, start=1)}
+        self._run_tray_scan = self.tray_scan() if self.config.measurement.tray_corrected else None
         self.engine.start(actions)
-        self._run_record = {"run_id": self.engine.run_id, "state": "Running", "started_at": datetime.now().astimezone().isoformat(), "plan": QueuePlan(tuple(self.queue_steps), self.homing).to_dict(), "actions": len(actions), "mode": "simulation"}
+        self._run_record = {"run_id": self.engine.run_id, "state": "Running", "kind": "sample",
+                            "measurement": self.config.measurement.to_dict(), "started_at": datetime.now().astimezone().isoformat(), "plan": QueuePlan(steps, self.homing).to_dict(), "actions": len(actions), "mode": "simulation"}
+        if is_tray_run(steps):
+            # Which tray type (and LabVIEW Tray #) the holder positions came from.
+            self._run_record["tray"] = self.config.tray.to_dict()
         try:
             self.repository.save_run(self._run_record, self.results)
         except OSError as exc:
@@ -362,11 +496,392 @@ class MainWindow(QMainWindow):
             # the Run page, which embeds the instrument twin.
             self.show_page("Run")
 
+    # ------------------------------------------------------- hardware runs
+
+    def _open_run_transport(self, subsystem):
+        """Open one serial port for a hardware run (tests replace this; they never open a COM port)."""
+        from ..infrastructure.serial_transport import PySerialTransport
+        transport = PySerialTransport(self.config.instruments.profile(subsystem))
+        transport.open()
+        return transport
+
+    def _port_holders(self) -> tuple[str, ...]:
+        """Pages that hold a port the run needs; one session per port."""
+        holders = []
+        motor = self.pages.get("Motor test")
+        if getattr(motor, "is_open", False):
+            holders.append("the Motor test page has the track connected")
+        commissioning = self.pages.get("Commissioning")
+        if getattr(commissioning, "_track", None) is not None and commissioning._track.transport.is_open:
+            holders.append("the Commissioning page has a track session open")
+        if getattr(commissioning, "busy", False):
+            holders.append("the Commissioning page is probing a port")
+        return tuple(holders)
+
+    def hardware_start_blockers(self, steps: tuple[QueueStep, ...] | None = None) -> tuple[str, ...]:
+        """Everything that stops a run on the instrument before any port is opened."""
+        from ..infrastructure.config import Subsystem, TRACK_PORT
+        problems = list(self.hardware_run_blockers(steps))
+        problems += list(self.config.squid_run.missing())
+        if not self.config.hardware_enabled:
+            problems.insert(0, "hardware access is locked (start the app with LONG_CORE_HARDWARE=1)")
+        track = self.config.instruments.profile(Subsystem.TRACK)
+        squid = self.config.instruments.profile(Subsystem.SQUID)
+        if (track.port or "").upper() != TRACK_PORT:
+            problems.append(f"the Track motor must be on {TRACK_PORT} (Commissioning page)")
+        if not squid.port or squid.port.upper() == TRACK_PORT:
+            problems.append(f"the SQUID needs its own port, not {TRACK_PORT} (Commissioning page)")
+        problems += list(self._port_holders())
+        return tuple(problems)
+
+    def start_hardware_run(self) -> bool:
+        """Run the queue on the instrument after the operator confirms its motion once."""
+        if not self.queue_steps or self.engine.active:
+            return False
+        if self.motion.active:
+            QMessageBox.information(self, "Track moving", "Wait for the track to stop before starting a run.")
+            return False
+        run_page: RunPage = self.pages["Run"]
+        self.homing = HomingPolicy(run_page.homing.currentText())
+        steps = self.run_steps()
+        try:
+            actions = self.build_run_actions()
+        except Exception as exc:
+            QMessageBox.warning(self, "Cannot build run", str(exc))
+            return False
+        record = {"kind": "sample", "plan": QueuePlan(steps, self.homing).to_dict()}
+        if is_tray_run(steps):
+            record["tray"] = self.config.tray.to_dict()
+        run_steps = {step.sample.sample_id: (number, step) for number, step in enumerate(steps, start=1)}
+        tray_scan = self.tray_scan() if self.config.measurement.tray_corrected else None
+        if tray_scan is not None and tray_scan.source != "hardware":
+            QMessageBox.warning(
+                self, "Tray scan is simulated",
+                f"Tray corrected is on, but the {self.config.active_tray}'s only scan is simulated. Scan the empty "
+                "tray on the instrument first, or turn Tray corrected off.",
+            )
+            return False
+        return self._launch_hardware(actions, record, steps, run_steps, tray_scan)
+
+    def _launch_hardware(self, actions, record, steps, run_steps, tray_scan) -> bool:
+        from ..infrastructure.config import Subsystem
+        from ..infrastructure.protocols import SquidRange
+        from ..infrastructure.serial_transport import RunAuthorization
+        from ..infrastructure.protocols import Axis as SquidAxis
+        from ..services.track import TrackController
+
+        blockers = self.hardware_start_blockers(steps)
+        if blockers:
+            QMessageBox.warning(self, "Cannot run on the instrument",
+                                "Fix these first:\n- " + "\n- ".join(blockers))
+            return False
+        squid_settings = self.config.squid_run
+        try:
+            calibration = hw.SquidRunCalibration(
+                squid_settings.x_cal, squid_settings.y_cal, squid_settings.z_cal,
+                ranges={SquidAxis.X: SquidRange(squid_settings.x_range), SquidAxis.Y: SquidRange(squid_settings.y_range),
+                        SquidAxis.Z: SquidRange(squid_settings.z_range)},
+                reading_sign=squid_settings.reading_sign,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "SQUID calibration", str(exc))
+            return False
+        opened = []
+
+        def close_ports() -> None:
+            for transport in opened:
+                try:
+                    transport.close()
+                except Exception as exc:  # runs on the run thread: log only, no GUI
+                    if self.logger is not None:
+                        self.logger.warning("Closing a run port failed: %s", exc)
+
+        try:
+            # Opening a port sends nothing; every frame after this is checked.
+            track_transport = self._open_run_transport(Subsystem.TRACK)
+            opened.append(track_transport)
+            squid_transport = self._open_run_transport(Subsystem.SQUID)
+            opened.append(squid_transport)
+            controller = TrackController(track_transport, self.config.track_commissioning)
+            run_id = uuid4().hex
+            # The AF/ARM ports are not commissioned yet, so a run with an inline
+            # treatment is refused here (treatment_driver=None).
+            plan = hw.prepare_hardware_run(actions, self.config.track_geometry, controller, run_id=run_id)
+        except Exception as exc:
+            close_ports()
+            QMessageBox.warning(self, "Cannot run on the instrument", str(exc))
+            return False
+        notes = (f"SQUID calibration {calibration.x:g} / {calibration.y:g} / {calibration.z:g}, "
+                 f"reading sign {calibration.reading_sign:+d}.",)
+        dialog = RunConfirmationDialog(plan.motion, self, getattr(self, "_last_operator", ""), notes)
+        if dialog.exec() != RunConfirmationDialog.DialogCode.Accepted:
+            close_ports()
+            self.log_event("Run on the instrument cancelled at the confirmation")
+            return False
+        operator = dialog.operator_name()
+        authorization = None
+        try:
+            confirmation = plan.motion.confirm(
+                operator=operator, displayed_digest=dialog.displayed_digest, at_instrument=dialog.tick.isChecked(),
+            )
+            authorization = RunAuthorization(track_transport, confirmation)
+            factory = partial(hw.HardwareRunExecutor, plan, authorization, controller, squid_transport, calibration)
+            worker = HardwareRunWorker(factory, len(actions), on_close=close_ports)
+        except Exception as exc:  # TrackCommandDenied, RunPlanError, or anything unexpected
+            if authorization is not None:
+                authorization.revoke()
+            close_ports()
+            QMessageBox.warning(self, "Cannot run on the instrument", str(exc))
+            return False
+        self._last_operator = operator
+        worker.operator_request.connect(self._on_operator_request)
+        self._hardware_worker = worker
+        run_page: RunPage = self.pages["Run"]
+        run_page.actions.setPlainText("\n".join(self._format_action(i, a) for i, a in enumerate(actions, 1)))
+        run_page.progress.setValue(0)
+        self._run_steps = run_steps
+        self._run_tray_scan = tray_scan
+        self.engine.start_worker(worker, run_id, len(actions), f"Running on the instrument ({operator})")
+        self._run_record = {
+            "run_id": run_id, "state": "Running", "started_at": datetime.now().astimezone().isoformat(),
+            "actions": len(actions), "mode": "hardware", "operator": operator, "motion_digest": plan.motion.digest,
+            "measurement": self.config.measurement.to_dict(), "squid_run": squid_settings.to_dict(), **record,
+        }
+        self.log_event(f"Run {run_id[:8]} on the instrument, confirmed by {operator}: {len(actions)} actions, "
+                       f"{len(plan.motion.targets)} track targets")
+        try:
+            self.repository.save_run(self._run_record, self.results)
+        except OSError as exc:
+            self.log_event(f"Cannot create run record: {exc}", logging.ERROR)
+            self.engine.abort()
+        self.refresh_all()
+        self.show_page("Run")
+        return True
+
+    def _on_operator_request(self, request: OperatorRequest) -> None:
+        """A paused or treatment step of a hardware run waits here for the operator."""
+        if request.answered:
+            return
+        if request.kind == "pause":
+            dialog = OfflinePauseDialog(request.payload, self)
+            if dialog.exec() == OfflinePauseDialog.DialogCode.Accepted:
+                resume = dialog.resume_value()
+                self.log_event(f"Run resumed after {resume.offline_treatment}: {resume.comment}")
+                request.reply(resume)
+            else:
+                request.reply(None)
+        elif request.kind == "treatment":
+            dialog = TreatmentConfirmationDialog(request.payload, self, getattr(self, "_last_operator", ""))
+            if dialog.exec() == TreatmentConfirmationDialog.DialogCode.Accepted:
+                consent = dialog.consent()
+                self.log_event(f"Treatment confirmed by {consent.operator}")
+                request.reply(consent)
+            else:
+                request.reply(None)
+        else:
+            request.reply(None)
+
+    # ------------------------------------------------------- track and tray
+
+    #: Click-to-move speeds, the Motor test page's presets (recovered LabVIEW ramps).
+    TRAY_SPEEDS: tuple[str, ...] = tuple(preset.label for preset in SPEEDS)
+
+    @property
+    def hardware_motion(self) -> bool:
+        """True when hardware is enabled: the app then never moves the track on its own."""
+        return self.config.hardware_enabled
+
+    @property
+    def track_busy(self) -> bool:
+        return self.engine.active or self.motion.active
+
+    def home_track(self) -> bool:
+        """Home the track; True when a simulated homing started.
+
+        Simulation: runs the homing routine (MOVE Home) on the simulated tray;
+        the twin shows it and the result is logged. With hardware enabled it
+        never moves: it opens the Motor test page's operator-confirmed Find
+        home and returns False.
+        """
+        if self.hardware_motion:
+            page = self.pages["Motor test"]
+            self.show_page("Motor test")
+            self._motor_tab(page, "Home and limits")
+            message = ("Homing moves the real track, so it is done on the Motor page: connect, tick Ready to move, "
+                       "then press Find home and confirm.")
+            self._motor_note(page, message)
+            self.log_event("Homing: use Find home on the Motor page (the app does not move the track on its own)")
+            return False
+        if self.track_busy:
+            self.log_event("Cannot home now: the track is busy", logging.WARNING)
+            return False
+        return self._start_motion("Homing", self._homing_actions())
+
+    def move_tray_to(self, target: TrayTarget, speed: str = "Normal") -> bool:
+        """Move the tray to a target; True when a simulated move started.
+
+        ``speed`` is one of TRAY_SPEEDS. Simulation: the simulated tray moves
+        there at that speed and the twin animates it. With hardware enabled it
+        never moves: it opens the Motor test page with the target position
+        and speed filled in for the operator to confirm, and returns False.
+        """
+        if not isinstance(target, TrayTarget):
+            raise TypeError("target must be a TrayTarget")
+        preset = next((p for p in SPEEDS if speed in (p.label, p.key)), None)
+        if preset is None:
+            raise ValueError(f"speed must be one of {', '.join(self.TRAY_SPEEDS)}")
+        geometry = self.config.track_geometry
+        position_cm = target.reference_cm(geometry)
+        steps_per_s = min(preset.max_speed, self.config.motor_test.max_speed)
+        velocity_cm_s = steps_per_s / geometry.steps_per_cm
+        if self.hardware_motion:
+            page = self.pages["Motor test"]
+            self.show_page("Motor test")
+            speed_choice = getattr(page, "speed_choice", None)
+            if speed_choice is not None:
+                speed_choice.set_value(preset.key)
+            if target.kind is TrayTargetKind.HOME:
+                self._motor_tab(page, "Home and limits")
+                message = "To bring the tray home, tick Ready to move, then press Find home and confirm."
+            else:
+                self._motor_tab(page, "Move")
+                problem = geometry.travel_problem(position_cm, target.label[:1].upper() + target.label[1:])
+                if problem:
+                    # Never clamp a hardware target to the end of the track: say why instead.
+                    self._motor_note(page, f"Not set: {problem}")
+                    self.log_event(f"Move to {target.label} refused: beyond a limit switch", logging.WARNING)
+                    return False
+                goto = getattr(page, "goto_cm", None)
+                if goto is not None:
+                    goto.setValue(position_cm)
+                message = (f"Go to position is set to {position_cm:.1f} cm ({target.label}) at "
+                           f"{preset.label.lower()} speed. Tick Ready to move, then press Go to position and confirm.")
+                stations = (target.station,) if target.station is not None else ()
+                missing = missing_setup(geometry, tray=target.kind is TrayTargetKind.HOLDER, stations=stations, run=False)
+                if missing:
+                    message += " Placeholders behind this position: " + "; ".join(missing) + "."
+            self._motor_note(page, message)
+            self.log_event(f"Move to {target.label}: confirm it on the Motor page")
+            return False
+        if self.track_busy:
+            self.log_event("Cannot move the tray now: the track is busy", logging.WARNING)
+            return False
+        problem = geometry.travel_problem(position_cm, target.label[:1].upper() + target.label[1:])
+        if problem:
+            self.log_event(f"Move refused: {problem}", logging.WARNING)
+            return False
+        if target.kind is TrayTargetKind.HOME:
+            actions = self._homing_actions("go home", velocity_cm_s)
+        else:
+            parameters = {"reference_cm": position_cm, "velocity_cm_s": velocity_cm_s}
+            if target.kind is TrayTargetKind.HOLDER:
+                parameters["holder"] = target.holder
+            actions = (Action(ActionOpcode.MOVE, purpose=f"go to {target.label}", move_target=MoveTarget.MEASURE,
+                              parameters=parameters),)
+        return self._start_motion(f"Move to {target.label} ({preset.label.lower()})", actions)
+
+    def stop_tray_motion(self) -> None:
+        """Stop a simulated homing or click-to-move at once."""
+        if self.motion.active:
+            self.motion.abort()
+
+    def holder_track_positions_cm(self) -> tuple[float, ...]:
+        """Track position of the tray reference that puts each holder (1..count) under the SQUID.
+
+        Follows from the latest homing and the geometry: home switch, home
+        offset, tray offset, tray top, holder offset and holder spacing. These
+        are placeholders while ``config.track_geometry.holders_calibrated`` is
+        False (the LabVIEW VIs store no site values).
+        """
+        geometry = self.config.track_geometry
+        return tuple(geometry.reference_for_holder(n, StationKind.SQUID) for n in range(1, geometry.holder_count + 1))
+
+    def tray_homed_at(self) -> datetime | None:
+        """Local time of the latest completed homing (simulated or live), or None."""
+        homed_at = self.instrument_state.snapshot().homed_at
+        return datetime.fromtimestamp(homed_at).astimezone() if homed_at is not None else None
+
+    def set_tray_geometry(self, geometry: TrackGeometry, message: str = "Tray geometry saved") -> bool:
+        """Save new track/tray geometry to the config file and show it on the twin at once.
+
+        Refused (False) while a run or a simulated move is under way.
+        """
+        if not isinstance(geometry, TrackGeometry):
+            raise TypeError("geometry must be a TrackGeometry")
+        if self.track_busy:
+            self.log_event("Geometry not changed: wait for the track to stop", logging.WARNING)
+            return False
+        self.config = replace(self.config, track_geometry=geometry)
+        self.instrument_state.set_geometry(geometry)
+        load_stations = getattr(self.pages["Motor test"], "_load_stations", None)
+        if load_stations is not None:
+            load_stations()
+        self.changed(message)
+        return True
+
+    def select_tray(self, name: str) -> bool:
+        """Make another tray type active: the Home page, runs and the twin use its values."""
+        if self.track_busy:
+            self.log_event("Tray type not changed: wait for the track to stop", logging.WARNING)
+            return False
+        if name == self.config.active_tray:
+            return True
+        self.config = self.config.with_active_tray(name)
+        self.instrument_state.set_geometry(self.config.track_geometry)
+        self.changed(f"Active tray: {name}")
+        return True
+
+    def save_tray_profile(self, profile, *, select: bool = False, message: str = "") -> bool:
+        """Add or update a tray type in the config (and the twin, when it is the active one)."""
+        if self.track_busy:
+            self.log_event("Tray type not saved: wait for the track to stop", logging.WARNING)
+            return False
+        self.config = self.config.with_tray(profile, select=select)
+        self.instrument_state.set_geometry(self.config.track_geometry)
+        self.changed(message or f"Tray type saved: {profile.name}")
+        return True
+
+    def _start_motion(self, job: str, actions: tuple[Action, ...]) -> bool:
+        self._motion_job = job
+        self.motion.start(actions)
+        self.log_event(f"{job} (simulated)")
+        self.refresh_all()
+        return True
+
+    def _on_motion_finished(self, state: str) -> None:
+        job, self._motion_job = self._motion_job, ""
+        if state == "Completed":
+            homed = self.tray_homed_at()
+            suffix = f"; home at {homed.strftime('%H:%M:%S')}" if homed and job == "Homing" else ""
+            self.log_event(f"{job} done (simulated){suffix}")
+        else:
+            self.log_event(f"{job} {state.lower()} (simulated)", logging.WARNING)
+        self.refresh_all()
+        if self._close_pending and not self.engine.active:
+            self.close()
+
+    @staticmethod
+    def _motor_tab(page, name: str) -> None:
+        tabs = getattr(page, "tabs", None)
+        if tabs is None:
+            return
+        for index in range(tabs.count()):
+            if tabs.tabText(index) == name:
+                tabs.setCurrentIndex(index)
+                return
+
+    @staticmethod
+    def _motor_note(page, message: str) -> None:
+        label = getattr(page, "result_label", None)
+        if label is not None:
+            label.setText(message)
+
     @staticmethod
     def _format_action(index: int, action: Action) -> str:
         details = [action.opcode.value]
         if action.sample_id: details.append(action.sample_id)
         if action.move_target: details.append(action.move_target.value)
+        if action.parameters.get("holder") is not None: details.append(f"holder {action.parameters['holder']}")
         if action.axis: details.append(action.axis.value)
         if action.daq_type: details.append(action.daq_type.value)
         if action.value is not None: details.append(str(action.value))
@@ -377,7 +892,10 @@ class MainWindow(QMainWindow):
         elif self.engine.state == "Paused": self.engine.resume()
 
     def abort_run(self) -> None:
-        if self.engine.active and QMessageBox.question(self, "Abort run", "Stop at the next safe action boundary?") == QMessageBox.StandardButton.Yes:
+        hardware = self.engine.active and not self.engine.can_pause
+        question = ("Stop the run on the instrument now? The track stops at once and the coils are switched off."
+                    if hardware else "Stop at the next safe action boundary?")
+        if self.engine.active and QMessageBox.question(self, "Abort run", question) == QMessageBox.StandardButton.Yes:
             self.engine.abort()
 
     def _on_action(self, current: int, total: int, action: Action) -> None:
@@ -389,8 +907,114 @@ class MainWindow(QMainWindow):
 
     def _on_measurement(self, record: dict[str, object]) -> None:
         self.results.append(record)
+        if record.get("daq_type") == "Background" and record.get("background_index") == 2:
+            self._process_measurement(record)
         if self.current_page_name in ("Plots", "Overview"):
             self.pages[self.current_page_name].refresh()
+
+    def _process_measurement(self, closing: dict[str, object]) -> None:
+        """Long Core Data Processor: correct a measurement once its Bkgnd #2 is in."""
+        key = run_processing.group_key(closing)
+        if key is None or closing.get("subject") == "TRAY":
+            return
+        group = run_processing.group_records(self.results, key)
+        steps = getattr(self, "_run_steps", {})
+
+        def metadata_for(sample_id):
+            entry = steps.get(sample_id)
+            return entry[1].sample if entry else None
+
+        problems = run_processing.process_group(
+            group, self.config.measurement, tray_scan=getattr(self, "_run_tray_scan", None),
+            metadata_for=metadata_for,
+        )
+        for problem in problems:
+            self.log_event(f"Not corrected: {problem}", logging.WARNING)
+
+    def start_tray_scan(self, on_instrument: bool = False) -> bool:
+        """Scan the empty active tray (Tray Information.vi); the result corrects later runs.
+
+        ``on_instrument`` runs it on the hardware after the operator confirms
+        its motion once; otherwise it is simulated, and a simulated scan is
+        marked so and never corrects hardware data.
+        """
+        if self.engine.active or self.motion.active:
+            QMessageBox.information(self, "Busy", "Wait for the run or the track to stop first.")
+            return False
+        geometry = self.config.track_geometry
+        tray = self.config.active_tray
+        try:
+            actions = ActionBuilder().build_tray_scan(geometry, self.config.measurement, tray, self.homing)
+            if not self._homes_first(actions):
+                actions = self._homing_actions("pre-run home") + actions
+            check_run_travel(actions, geometry)
+        except Exception as exc:
+            QMessageBox.warning(self, "Cannot scan the tray", str(exc))
+            return False
+        if on_instrument:
+            record = {"kind": "tray scan", "tray_name": tray, "tray": self.config.tray.to_dict()}
+            return self._launch_hardware(actions, record, (), {}, None)
+        self._run_steps = {}
+        self._run_tray_scan = None
+        self.engine.start(actions)
+        self._run_record = {
+            "run_id": self.engine.run_id, "state": "Running", "kind": "tray scan", "tray_name": tray,
+            "started_at": datetime.now().astimezone().isoformat(), "actions": len(actions), "mode": "simulation",
+            "measurement": self.config.measurement.to_dict(), "tray": self.config.tray.to_dict(),
+        }
+        self.log_event(f"Empty-tray scan of the {tray}: {len(actions)} actions")
+        self.refresh_all()
+        self.show_page("Run")
+        return True
+
+    def _store_tray_scan(self, run_id: str, tray_name: str) -> None:
+        geometry = self.config.track_geometry
+        records = [r for r in self.results if r.get("run_id") == run_id]
+        try:
+            scan = run_processing.tray_scan_from_records(
+                records, tray_name,
+                source="hardware" if (self._run_record or {}).get("mode") == "hardware" else "simulated",
+                sample_interval_cm=geometry.sample_interval_cm,
+                leader_cm=geometry.leader_length_cm, trailer_cm=geometry.trailer_length_cm,
+            )
+            self._tray_scans = self.repository.save_tray_scan(scan)
+        except (DomainValidationError, OSError, ValueError) as exc:
+            self.log_event(f"Tray scan not stored: {exc}", logging.ERROR)
+            QMessageBox.warning(self, "Tray scan not stored", str(exc))
+            return
+        self.log_event(f"Stored the empty-tray scan of the {tray_name}: {len(scan.points)} positions, "
+                       f"{'drift corrected' if scan.drift_corrected else 'not drift corrected'}")
+
+    def _write_dat(self, run_id: str) -> None:
+        """Long Core Header/Data Writer: one tab-separated .DAT file per run, LabVIEW columns."""
+        rows = [r for r in self.results if r.get("run_id") == run_id and r.get("x_corr") is not None]
+        if not rows:
+            return
+        geometry = self.config.track_geometry
+        steps = getattr(self, "_run_steps", {})
+        base = {"Leader length": geometry.leader_length_cm, "Trailer length": geometry.trailer_length_cm,
+                "Settling time": geometry.delay_after_move_s}
+
+        def context(row):
+            values = dict(base)
+            entry = steps.get(row.get("sample_id"))
+            if entry:
+                number, step = entry
+                values["Run #"] = number
+                if step.sample.volume_cc:
+                    values["Volume"] = step.sample.volume_cc
+                values.update(treatment_columns(step.treatment_type, step.treatment_value))
+            return values
+
+        started = (self._run_record or {}).get("started_at", "")[:19].replace(":", "").replace("-", "")
+        path = Path(self.repository.directory) / "dat" / f"{started or 'run'}_{run_id[:8]}.DAT"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_dat(path, rows, context, save_leader_trailer=not self.config.measurement.strip_leader_trailer)
+        except (OSError, ValueError) as exc:
+            self.log_event(f"Could not write the .DAT file: {exc}", logging.ERROR)
+            return
+        self.log_event(f"Wrote {path.name} ({len(rows)} rows)")
 
     def _on_progress(self, current: int, total: int) -> None:
         self.instrument_state.publish_queue(expected_action=current, completed_actions=current)
@@ -409,17 +1033,23 @@ class MainWindow(QMainWindow):
     def _on_finished(self, state: str) -> None:
         self.instrument_state.publish_queue(run_state=state)
         self.pages["Run"].state.setText(state)
-        self.pages["Run"].detail.setText(f"Simulation {state.lower()}")
+        mode = "Run" if (self._run_record or {}).get("mode") == "hardware" else "Simulation"
+        self.pages["Run"].detail.setText(f"{mode} {state.lower()}")
         self.status_run.setText(f"Run {state.lower()}")
         if state == "Completed":
             self.pages["Run"].clear_highlight()
+        if self._run_record and state == "Completed":
+            if self._run_record.get("kind") == "tray scan":
+                self._store_tray_scan(self._run_record["run_id"], self._run_record["tray_name"])
+            else:
+                self._write_dat(self._run_record["run_id"])
         if self._run_record:
             self._run_record.update(state=state, finished_at=datetime.now().astimezone().isoformat())
             try:
                 self.repository.save_run(self._run_record, self.results)
             except OSError as exc:
                 self.log_event(f"Could not save run record: {exc}", logging.ERROR)
-            finished_run = self._run_record["run_id"]
+            finished_run = self._run_record["run_id"] if self._run_record.get("kind") != "tray scan" else None
             self._run_record = None
         else:
             finished_run = None
@@ -448,8 +1078,14 @@ class MainWindow(QMainWindow):
         if commissioning.busy:
             QMessageBox.information(self, "Probe in progress", "Wait for the serial probe to finish before closing.")
             event.ignore(); return
+        if self.motion.active:
+            self._close_pending = True
+            self.motion.abort()
+            event.ignore()
+            return
         if self.engine.active:
-            answer = QMessageBox.question(self, "Run active", "Abort the active simulation and close?")
+            what = "simulation" if self.engine.can_pause else "run on the instrument (track abort, coils off)"
+            answer = QMessageBox.question(self, "Run active", f"Abort the active {what} and close?")
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore(); return
             self._close_pending = True

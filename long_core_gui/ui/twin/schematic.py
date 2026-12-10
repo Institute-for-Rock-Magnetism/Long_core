@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import time
 from typing import Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -18,7 +19,7 @@ from PySide6.QtGui import (
     QPolygonF,
     QRadialGradient,
 )
-from PySide6.QtWidgets import QSizePolicy, QWidget
+from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
 from ...domain.twin import (
     CoilState,
@@ -31,7 +32,8 @@ from ...domain.twin import (
     track_readout,
 )
 from ...services.twin_feed import InstrumentStateStore
-from ..theme import ThemePalette, active_palette
+from ..theme import ThemePalette, active_palette, style_token
+from ..tray import TrayTargetChoice
 from .formatting import (
     display_status,
     format_cm,
@@ -66,7 +68,15 @@ def _tint(color: str, alpha: int) -> QColor:
 
 
 class TrackSchematic(QWidget):
-    """Display-only scaled schematic of the 2G track, tray, switches, and coils."""
+    """Scaled schematic of the 2G track, tray, cups, switches, and coils.
+
+    It only draws. In interactive mode (``set_interactive(True)``) a click on
+    the home switch, a cup or a station selects it as a target and emits
+    ``target_selected``; it never moves anything. The page that embeds it owns
+    the explicit Move button.
+    """
+
+    target_selected = Signal(object)
 
     def __init__(
         self,
@@ -83,6 +93,12 @@ class TrackSchematic(QWidget):
         self._last_target_pill_rect: QRectF | None = None
         self._last_target_label: str = ""
         self._last_station_labels_bottom: float | None = None
+        self._interactive = False
+        self._selected: TrayTargetChoice | None = None
+        self._preview_geometry: TrackGeometry | None = None
+        self._hit_regions: list[tuple[QRectF, TrayTargetChoice, str]] = []
+        self._last_cup_rects: dict[int, QRectF] = {}
+        self._planned_contents: dict[int, str] = {}
         self.setMinimumHeight(196)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -114,11 +130,101 @@ class TrackSchematic(QWidget):
     def last_station_labels_bottom(self) -> float | None:
         return self._last_station_labels_bottom
 
+    @property
+    def last_cup_rects(self) -> dict[int, QRectF]:
+        """Cup number -> drawn rectangle, from the last paint."""
+        return dict(self._last_cup_rects)
+
+    @property
+    def hit_regions(self) -> list[tuple[QRectF, TrayTargetChoice, str]]:
+        """Clickable (rectangle, target, tooltip) regions from the last paint."""
+        return list(self._hit_regions)
+
+    # ---------------------------------------------------- target selection
+
+    def set_interactive(self, interactive: bool) -> None:
+        self._interactive = bool(interactive)
+        self.setMouseTracking(self._interactive)
+        if not self._interactive:
+            self.unsetCursor()
+        self.update()
+
+    @property
+    def interactive(self) -> bool:
+        return self._interactive
+
+    @property
+    def selected_target(self) -> TrayTargetChoice | None:
+        return self._selected
+
+    def set_selected_target(self, target: TrayTargetChoice | None) -> None:
+        if target != self._selected:
+            self._selected = target
+            self.update()
+
+    def set_planned_contents(self, contents: dict[int, str]) -> None:
+        """Cup -> sample planned for the next run, drawn while no run reports tray contents."""
+        contents = dict(contents)
+        if contents != self._planned_contents:
+            self._planned_contents = contents
+            self.update()
+
+    def set_preview_geometry(self, geometry: TrackGeometry | None) -> None:
+        """Draw with unsaved holder settings (``None`` returns to the store's geometry)."""
+        self._preview_geometry = geometry
+        self.update()
+
+    def target_at(self, point: QPointF) -> TrayTargetChoice | None:
+        # Cups sit on top of the rail and stations: they win ties.
+        for rect, target, _tip in self._hit_regions:
+            if rect.contains(point):
+                return target
+        return None
+
+    def _tooltip_at(self, point: QPointF) -> str:
+        for rect, _target, tip in self._hit_regions:
+            if rect.contains(point):
+                return tip
+        return ""
+
+    def mousePressEvent(self, event) -> None:
+        if self._interactive and event.button() == Qt.MouseButton.LeftButton:
+            target = self.target_at(event.position())
+            if target is not None:
+                self.set_selected_target(target)
+                self.target_selected.emit(target)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._interactive:
+            if self.target_at(event.position()) is not None:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.unsetCursor()
+        super().mouseMoveEvent(event)
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.ToolTip:
+            tip = self._tooltip_at(QPointF(event.pos()))
+            if tip:
+                QToolTip.showText(event.globalPos(), tip, self)
+            else:
+                QToolTip.hideText()
+                event.ignore()
+            return True
+        return super().event(event)
+
     def paintEvent(self, event) -> None:
         now = self._now_provider()
         snap = self._store.snapshot(now)
+        if self._preview_geometry is not None:
+            snap = replace(snap, geometry=self._preview_geometry)
         readout = track_readout(snap.track, snap.geometry, now)
         pal = active_palette()
+        self._hit_regions = []
+        self._last_cup_rects = {}
         self._last_readout = readout
         self._last_target_x = None
         self._last_target_pill_rect = None
@@ -283,7 +389,25 @@ class TrackSchematic(QWidget):
                     pal=pal,
                 )
 
-        # 8. Primary tray + direction chevrons (position-driven)
+        # 7b. Where the selected target would put the tray (interactive mode only)
+        destination = self._destination_cm(geometry)
+        if self._interactive and destination is not None and not (sample is not None and sample.moving):
+            accent = QColor(style_token("accent"))
+            self._draw_ghost_tray(
+                painter,
+                geometry,
+                destination,
+                cm_to_x,
+                rail_rect,
+                label="",
+                color=accent,
+                fill=QColor(accent.red(), accent.green(), accent.blue(), 22),
+                border=QColor(accent.red(), accent.green(), accent.blue(), 150),
+                pal=pal,
+            )
+
+        # 8. Primary tray, its cups + direction chevrons (position-driven)
+        contents = {holder: sample_id for holder, sample_id in snap.tray_contents} or dict(self._planned_contents)
         if readout.position_cm is not None:
             self._draw_tray(
                 painter,
@@ -294,6 +418,9 @@ class TrackSchematic(QWidget):
                 sample_id=snap.queue.sample_id or "",
                 provenance=snap.track.provenance,
                 pal=pal,
+                contents=contents,
+                active_holder=snap.active_holder,
+                compact=compact,
             )
             if sample is not None and sample.moving and readout.direction:
                 self._draw_direction_chevrons(
@@ -334,6 +461,36 @@ class TrackSchematic(QWidget):
             compact,
             pal,
         )
+        # Cups win over stations and the rail when regions overlap.
+        self._hit_regions.sort(key=lambda region: region[1].kind != "holder")
+
+    def _destination_cm(self, geometry: TrackGeometry) -> float | None:
+        """Tray-reference position the selected target would move to."""
+        target = self._selected
+        if target is None:
+            return None
+        try:
+            if target.kind == "home":
+                return geometry.reference_cm
+            if target.kind == "holder" and target.holder is not None:
+                return geometry.reference_for_holder(target.holder, StationKind.SQUID)
+            if target.kind == "station" and target.station is not None:
+                return geometry.station(target.station).position_cm
+        except (ValueError, StopIteration):
+            return None
+        return None
+
+    def _add_hit(self, rect: QRectF, target: TrayTargetChoice, tip: str) -> None:
+        if self._interactive:
+            self._hit_regions.append((QRectF(rect), target, tip))
+
+    def _draw_selection_ring(self, painter: QPainter, rect: QRectF, radius: float) -> None:
+        accent = QColor(style_token("accent"))
+        painter.save()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(accent, 2.2))
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.restore()
 
     def _draw_top_bar(
         self,
@@ -528,6 +685,10 @@ class TrackSchematic(QWidget):
         painter.setPen(QPen(border, 1.8 if af_on else 1.2))
         painter.setBrush(fill)
         painter.drawRoundedRect(rect, 9.0, 9.0)
+        af_target = TrayTargetChoice.at_station(StationKind.AF_COIL)
+        self._add_hit(rect, af_target, f"AF coil center, {station.position_cm:.1f} cm: click to select")
+        if self._interactive and self._selected == af_target:
+            self._draw_selection_ring(painter, rect.adjusted(-3.0, -3.0, 3.0, 3.0), 11.0)
 
         rib_color = orange if af_on else QColor(pal.inst_idle_rib)
         painter.setPen(QPen(rib_color, 1.2))
@@ -642,6 +803,10 @@ class TrackSchematic(QWidget):
         painter.setBrush(_tint(pal.teal, 46) if daq_on else QColor(pal.squid_idle_fill))
         painter.drawRoundedRect(neck_rect, 3.0, 3.0)
         painter.drawRoundedRect(body_rect, 10.0, 10.0)
+        squid_target = TrayTargetChoice.at_station(StationKind.SQUID)
+        self._add_hit(body_rect.united(neck_rect), squid_target, f"SQUID, {station.position_cm:.1f} cm: click to select")
+        if self._interactive and self._selected == squid_target:
+            self._draw_selection_ring(painter, body_rect.united(neck_rect).adjusted(-3.0, -3.0, 3.0, 3.0), 12.0)
 
         painter.setPen(QPen(teal if daq_on else QColor(pal.inst_idle_rib), 1.0))
         painter.drawLine(
@@ -751,6 +916,10 @@ class TrackSchematic(QWidget):
 
         home_lamp_y = rail_rect.top() - 8.0
         self._draw_lamp(painter, home_x, home_lamp_y, bit_lit("home_switch_bit"), "Home", teal, compact, pal, inline_right=True)
+        home_rect = QRectF(home_x - 10.0, home_lamp_y - 9.0, 52.0, 18.0)
+        self._add_hit(home_rect, TrayTargetChoice.home(), "Home switch: click to select")
+        if self._interactive and self._selected is not None and self._selected.kind == "home":
+            self._draw_selection_ring(painter, home_rect, 8.0)
 
         if bits_unverified:
             font = QFont("Segoe UI", 6.8 if compact else 7.2)
@@ -816,7 +985,7 @@ class TrackSchematic(QWidget):
             left, right = (x0, x1) if x0 <= x1 else (x1, x0)
             return QRectF(left, y, max(1.5, right - left), h)
 
-        outer_u0 = -geometry.leader_length_cm
+        outer_u0 = geometry.tray_top_cm
         outer_u1 = outer_u0 + geometry.full_tray_length_cm
         outer = span_rect(outer_u0, outer_u1)
         bands = tuple(span_rect(u0, u1) for u0, u1 in geometry.tray_extents_cm)
@@ -925,8 +1094,14 @@ class TrackSchematic(QWidget):
         sample_id: str,
         provenance: Provenance,
         pal: ThemePalette,
+        contents: dict[int, str] | None = None,
+        active_holder: int | None = None,
+        compact: bool = False,
     ) -> None:
         outer, (leader, sample, trailer) = self._tray_band_rects(geometry, pos_cm, cm_to_x, rail_rect)
+        cup_xs = [cm_to_x(pos_cm + geometry.away_sign * u) for u in geometry.holder_centers_cm]
+        spacing_px = abs(cup_xs[1] - cup_xs[0]) if len(cup_xs) > 1 else rail_rect.height()
+        draw_cups = spacing_px >= 6.0
         clip_box = QRectF(rail_rect.left() - 1.0, rail_rect.top() - 7.0, rail_rect.width() + 2.0, rail_rect.height() + 10.0)
 
         painter.save()
@@ -954,7 +1129,7 @@ class TrackSchematic(QWidget):
         painter.setFont(QFont("Segoe UI", 7.8, QFont.Weight.Bold))
         painter.setPen(_on_fill(pal))
         caption = sample_id if sample_id else "Sample"
-        if vis_sample.width() >= 24.0:
+        if vis_sample.width() >= 24.0 and not draw_cups:
             painter.drawText(vis_sample.adjusted(4.0, 0.0, -4.0, 0.0), Qt.AlignmentFlag.AlignCenter, caption)
 
         painter.setFont(QFont("Segoe UI", 6.5, QFont.Weight.DemiBold))
@@ -980,6 +1155,96 @@ class TrackSchematic(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(pal.orange))
         painter.drawPolygon(tri)
+        painter.restore()
+
+        if draw_cups:
+            self._draw_cups(
+                painter, cup_xs, spacing_px, rail_rect, contents or {}, active_holder, provenance, compact, pal,
+            )
+
+    def _draw_cups(
+        self,
+        painter: QPainter,
+        cup_xs: list[float],
+        spacing_px: float,
+        rail_rect: QRectF,
+        contents: dict[int, str],
+        active_holder: int | None,
+        provenance: Provenance,
+        compact: bool,
+        pal: ThemePalette,
+    ) -> None:
+        """Cups 1..n on the tray: filled when loaded, numbered, the active one in orange."""
+        cy = rail_rect.center().y()
+        radius = max(3.0, min(rail_rect.height() * 0.36, spacing_px * 0.42, 10.0))
+        number_font = QFont("Segoe UI", 6.6 if radius < 8.0 else 7.4, QFont.Weight.Bold)
+        id_font = QFont("Segoe UI", 6.6 if compact else 7.0, QFont.Weight.DemiBold)
+        id_metrics = QFontMetricsF(id_font)
+        orange = QColor(pal.orange)
+        loaded_fill = QColor(pal.sample_fill_live if provenance is Provenance.LIVE else pal.sample_fill_sim)
+        visible = rail_rect.adjusted(-radius, -12.0, radius, 0.0)
+        painter.save()
+        for number, x in enumerate(cup_xs, start=1):
+            center = QPointF(x, cy)
+            rect = QRectF(x - radius, cy - radius, radius * 2.0, radius * 2.0)
+            if not visible.contains(center):
+                continue
+            self._last_cup_rects[number] = rect
+            sample_id = contents.get(number, "")
+            active = number == active_holder
+            if active:
+                glow = QRadialGradient(center, radius * 2.2)
+                c0 = QColor(pal.orange_glow)
+                c0.setAlpha(150)
+                c1 = QColor(pal.orange_glow)
+                c1.setAlpha(0)
+                glow.setColorAt(0.0, c0)
+                glow.setColorAt(1.0, c1)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(glow)
+                painter.drawEllipse(center, radius * 2.2, radius * 2.2)
+            if active:
+                painter.setPen(QPen(orange.darker(115), 1.4))
+                painter.setBrush(orange)
+                ink = _on_fill(pal)
+            elif sample_id:
+                painter.setPen(QPen(QColor(pal.tray_outline), 1.2))
+                painter.setBrush(loaded_fill.darker(112) if pal.mode == "light" else loaded_fill.lighter(115))
+                ink = _on_fill(pal)
+            else:
+                painter.setPen(QPen(QColor(pal.tray_outline), 1.1))
+                painter.setBrush(QColor(pal.tray_base))
+                ink = QColor(pal.ink_soft)
+            painter.drawEllipse(center, radius, radius)
+            if radius >= 5.0:
+                painter.setFont(number_font)
+                painter.setPen(ink)
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(number))
+            if self._interactive and self._selected is not None and self._selected.kind == "holder" \
+                    and self._selected.holder == number:
+                accent = QColor(style_token("accent"))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(accent, 2.4))
+                painter.drawEllipse(center, radius + 3.0, radius + 3.0)
+            # Only the cup being measured is captioned: IDs over every cup run
+            # into each other and into the home-lamp labels. The rest are in
+            # the tooltips and the Home page's cup table.
+            if sample_id and active and spacing_px >= 20.0:
+                painter.setFont(id_font)
+                painter.setPen(QColor(pal.ink_soft))
+                width = max(10.0, min(110.0, spacing_px * 2.4))
+                text = id_metrics.elidedText(sample_id, Qt.TextElideMode.ElideRight, width)
+                painter.drawText(
+                    QRectF(x - width / 2.0, rail_rect.top() - 12.5, width, 11.0),
+                    Qt.AlignmentFlag.AlignCenter, text,
+                )
+            state = f"{sample_id}" if sample_id else "empty"
+            if active:
+                state += ", being measured"
+            self._add_hit(
+                rect.adjusted(-4.0, -4.0, 4.0, 4.0), TrayTargetChoice.cup(number),
+                f"Cup {number}: {state}. Click to select",
+            )
         painter.restore()
 
     def _draw_squid_sensing_region(
@@ -1141,5 +1406,18 @@ class TrackSchematic(QWidget):
             painter.setBrush(dot_cal if station.calibrated else dot_uncal)
             painter.drawEllipse(QPointF(x, rail_bottom + 2.0), 2.2, 2.2)
 
-            painter.setPen(ink_soft)
-            painter.drawText(QRectF(lx, y, tw, label_h), Qt.AlignmentFlag.AlignCenter, text)
+            label_rect = QRectF(lx, y, tw, label_h)
+            target = TrayTargetChoice.at_station(station.kind)
+            if self._interactive and self._selected == target:
+                accent = QColor(style_token("accent"))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 40))
+                painter.drawRoundedRect(label_rect.adjusted(-3.0, -1.0, 3.0, 1.0), 5.0, 5.0)
+                painter.setPen(accent)
+            else:
+                painter.setPen(ink_soft)
+            painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, text)
+            self._add_hit(
+                label_rect.adjusted(-3.0, -2.0, 3.0, 2.0), target,
+                f"{name}, {station.position_cm:.1f} cm: click to select",
+            )

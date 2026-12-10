@@ -8,6 +8,9 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Mapping
 
+from ..domain.track_setup import apply_site_values
+from ..domain.measurement import MeasurementSettings
+from ..domain.tray_profiles import TrayProfile, sync_profiles
 from ..domain.twin import TrackGeometry
 
 APPLICATION_CONFIG_VERSION = 1
@@ -303,6 +306,61 @@ class InstrumentConfig:
         return cls(version=version, profiles=profiles)
 
 
+#: SQUID Configuration of the site (reconstructions/sample_handler/SITE_SETUP_VALUES.md,
+#: "Calibration X / Y / Z (current)": DFDS of Set Up SQUID Configuration.vi and
+#: SQUID Subsystem.ctl, the same values the instrument PC used in 2026).
+SITE_SQUID_CALIBRATION = (8.21e-5, 8.34e-5, 4.32e-5)
+SQUID_RANGE_NAMES = ("1x range", "10x range", "100x range", "Extended range")
+
+
+@dataclass(frozen=True, slots=True)
+class SquidRunSettings:
+    """SQUID calibration for hardware runs (Set Up SQUID Configuration.vi).
+
+    ``reading_sign`` is the sign of ``counter + analog``. The recovered SQUID
+    DAQ.vi gives +1; the live probe note in AGENTS.md gives -(data + count).
+    It starts at 0, not set, and hardware runs are refused until the operator
+    settles it on a known sample.
+    """
+
+    x_cal: float = SITE_SQUID_CALIBRATION[0]
+    y_cal: float = SITE_SQUID_CALIBRATION[1]
+    z_cal: float = SITE_SQUID_CALIBRATION[2]
+    reading_sign: int = 0
+    x_range: str = "1x range"
+    y_range: str = "1x range"
+    z_range: str = "1x range"
+
+    def __post_init__(self) -> None:
+        for name in ("x_cal", "y_cal", "z_cal"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value == 0:
+                raise ConfigValidationError(f"SQUID {name} must be a finite, nonzero number")
+        if type(self.reading_sign) is not int or self.reading_sign not in (-1, 0, 1):
+            raise ConfigValidationError("SQUID reading_sign must be -1, +1, or 0 (not set)")
+        for name in ("x_range", "y_range", "z_range"):
+            if getattr(self, name) not in SQUID_RANGE_NAMES:
+                raise ConfigValidationError(f"SQUID {name} must be one of {', '.join(SQUID_RANGE_NAMES)}")
+
+    def missing(self) -> tuple[str, ...]:
+        """What still blocks a hardware run."""
+        if self.reading_sign == 0:
+            return ("the SQUID reading sign (+1 or -1): settle it on a known sample",)
+        return ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in type(self).__dataclass_fields__}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SquidRunSettings":
+        if not isinstance(data, Mapping):
+            raise ConfigValidationError("squid_run must be an object")
+        unknown = set(data) - set(cls.__dataclass_fields__)
+        if unknown:
+            raise ConfigValidationError(f"unknown squid_run fields: {sorted(unknown)}")
+        return cls(**data)
+
+
 @dataclass(frozen=True, slots=True)
 class ApplicationConfig:
     """Top-level application configuration with conservative hardware defaults."""
@@ -320,9 +378,20 @@ class ApplicationConfig:
     instruments: InstrumentConfig = field(default_factory=InstrumentConfig)
     track_commissioning: TrackCommissioningLimits = field(default_factory=TrackCommissioningLimits)
     simulation_speed: float = 10.0
-    track_geometry: TrackGeometry = field(default_factory=TrackGeometry)
+    # Placeholders, with any recorded site values (domain/track_setup.SITE_VALUES) dropped in.
+    track_geometry: TrackGeometry = field(default_factory=lambda: apply_site_values(TrackGeometry()))
     motor_test: MotorTestLimits = field(default_factory=MotorTestLimits)
     irm_database: IrmDatabaseSettings = field(default_factory=IrmDatabaseSettings)
+    # Named tray types; track_geometry holds the active one's values and the
+    # active profile mirrors it (domain/tray_profiles.py). Empty means "make
+    # the current holder geometry the default profile" (configs saved before
+    # tray types).
+    trays: tuple[TrayProfile, ...] = ()
+    active_tray: str = ""
+    # LabVIEW Measurement Parameters switches (# DAQs, Drift/Tray Corrected,
+    # strip leader/trailer); domain/measurement.py.
+    measurement: MeasurementSettings = field(default_factory=MeasurementSettings)
+    squid_run: SquidRunSettings = field(default_factory=SquidRunSettings)
 
     def __post_init__(self) -> None:
         if self.version != APPLICATION_CONFIG_VERSION:
@@ -360,6 +429,41 @@ class ApplicationConfig:
             raise ConfigValidationError("motor_test must be MotorTestLimits")
         if not isinstance(self.irm_database, IrmDatabaseSettings):
             raise ConfigValidationError("irm_database must be IrmDatabaseSettings")
+        if not isinstance(self.measurement, MeasurementSettings):
+            raise ConfigValidationError("measurement must be MeasurementSettings")
+        if not isinstance(self.squid_run, SquidRunSettings):
+            raise ConfigValidationError("squid_run must be SquidRunSettings")
+        if any(not isinstance(tray, TrayProfile) for tray in self.trays):
+            raise ConfigValidationError("trays must be TrayProfile values")
+        try:
+            trays, active = sync_profiles(tuple(self.trays), self.active_tray, self.track_geometry)
+        except ValueError as exc:
+            raise ConfigValidationError(str(exc)) from exc
+        object.__setattr__(self, "trays", trays)
+        object.__setattr__(self, "active_tray", active)
+
+    @property
+    def tray(self) -> TrayProfile:
+        """The active tray profile."""
+        return next(tray for tray in self.trays if tray.name == self.active_tray)
+
+    def with_active_tray(self, name: str) -> "ApplicationConfig":
+        """Select another tray type: its values replace the tray fields of track_geometry."""
+        profile = next((tray for tray in self.trays if tray.name == name), None)
+        if profile is None:
+            raise ConfigValidationError(f"no tray named {name!r}")
+        return replace(self, track_geometry=profile.apply_to(self.track_geometry), active_tray=name)
+
+    def with_tray(self, profile: TrayProfile, *, select: bool = False) -> "ApplicationConfig":
+        """Add or replace a tray profile (by name); select it when asked or when it is active."""
+        if any(tray.name == profile.name for tray in self.trays):
+            trays = tuple(profile if tray.name == profile.name else tray for tray in self.trays)
+        else:
+            trays = self.trays + (profile,)
+        config = replace(self, trays=trays)
+        if select or profile.name == self.active_tray:
+            config = replace(config, track_geometry=profile.apply_to(config.track_geometry), active_tray=profile.name)
+        return config
 
     def to_dict(self) -> dict[str, Any]:
         values = self._to_dict()
@@ -369,6 +473,10 @@ class ApplicationConfig:
             del values["motor_test"]
         if self.irm_database == IrmDatabaseSettings():
             del values["irm_database"]
+        if self.measurement == MeasurementSettings():
+            del values["measurement"]
+        if self.squid_run == SquidRunSettings():
+            del values["squid_run"]
         return values
 
     def _to_dict(self) -> dict[str, Any]:
@@ -395,6 +503,10 @@ class ApplicationConfig:
             "irm_database": {
                 name: getattr(self.irm_database, name) for name in IrmDatabaseSettings.__dataclass_fields__
             },
+            "trays": [tray.to_dict() for tray in self.trays],
+            "active_tray": self.active_tray,
+            "measurement": self.measurement.to_dict(),
+            "squid_run": self.squid_run.to_dict(),
         }
 
     @classmethod
@@ -417,9 +529,21 @@ class ApplicationConfig:
                 values["irm_database"] = IrmDatabaseSettings(**values["irm_database"])
             if "track_geometry" in values:
                 try:
-                    values["track_geometry"] = TrackGeometry.from_dict(values["track_geometry"])
+                    values["track_geometry"] = apply_site_values(TrackGeometry.from_dict(values["track_geometry"]))
                 except ValueError as exc:
                     raise ConfigValidationError(f"invalid track_geometry: {exc}") from exc
+            if "measurement" in values:
+                try:
+                    values["measurement"] = MeasurementSettings.from_dict(values["measurement"])
+                except ValueError as exc:
+                    raise ConfigValidationError(f"invalid measurement settings: {exc}") from exc
+            if "squid_run" in values:
+                values["squid_run"] = SquidRunSettings.from_dict(values["squid_run"])
+            if "trays" in values:
+                try:
+                    values["trays"] = tuple(TrayProfile.from_dict(tray) for tray in values["trays"])
+                except ValueError as exc:
+                    raise ConfigValidationError(f"invalid trays: {exc}") from exc
             return cls(**values)
         except TypeError as exc:
             raise ConfigValidationError("invalid application config") from exc

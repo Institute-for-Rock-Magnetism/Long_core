@@ -603,6 +603,9 @@ QTableWidget, QTableView, QListWidget, QListView, QTreeView {
 }
 QTableWidget::item, QTableView::item { padding: 3px 8px; border: none; }
 QTableWidget::item:hover, QListWidget::item:hover { background: __row_hover__; }
+/* Paint selected cells here: left to the native Windows 11 style, every cell of a
+   selected row gets a short accent bar at its left edge. */
+QTableWidget::item:selected, QTableView::item:selected { background: __selection_bg__; color: __selection_fg__; }
 QListWidget::item { padding: 6px 8px; border-radius: 8px; }
 QListWidget::item:selected { background: __accent_soft__; color: __accent__; }
 QHeaderView { background: transparent; }

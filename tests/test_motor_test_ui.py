@@ -111,6 +111,12 @@ class MotorTestPageTests(unittest.TestCase):
             self.assertEqual(self.transport().position, target)
         self.page.stations.selectRow(1)
         self.confirm(self.page.teach_station)
+        self.assertFalse(self.window.config.track_geometry.stations[1].calibrated)  # not homed: refused
+        self.assertIn("Find home first", self.page.result_label.text())
+        self.confirm(self.page.home)
+        self.page.stations.selectRow(1)
+        self.assertEqual(self.page.teach_button.text(), f"Set {self.window.config.track_geometry.stations[1].name} here")
+        self.confirm(self.page.teach_station)
         station = self.window.config.track_geometry.stations[1]
         self.assertTrue(station.calibrated)
         self.assertEqual(cm_to_steps(station.position_cm, self.window.config.track_geometry), self.transport().position)

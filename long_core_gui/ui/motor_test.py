@@ -13,7 +13,7 @@ authorized for its exact bytes; Stop (Q) and Abort (.) never wait.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Callable
 
@@ -26,6 +26,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from ..domain.track_setup import (
+    LABVIEW_LAST_PROFILE, SETUP_FIELD, STATION_LABELS, LimitCalibration, ScaleRun, average_scale, changed_bits, entered,
+    inches, switch_bits,
+)
 from ..domain.twin import Provenance, cm_to_steps, steps_to_cm
 from ..infrastructure.config import TRACK_PORT, Subsystem
 from ..infrastructure.protocols import Smc25PollCode
@@ -143,6 +147,7 @@ class TrackBar(QWidget):
             return
         lines = [f"{station.name}: {station.position_cm:.1f} cm" + ("" if station.calibrated else " (not calibrated)")
                  for station in geometry.stations]
+        lines.insert(0, "The marker is the tray reference point: LabVIEW measures every position from it.")
         self.setToolTip("\n".join(lines))
 
     def paintEvent(self, event) -> None:
@@ -193,6 +198,19 @@ class TrackBar(QWidget):
             painter.drawPath(path)
 
 
+@dataclass
+class _Calibration:
+    """Readings of one guided calibration: (VP, VI) at each switch, ruler runs."""
+
+    baseline_vi: int | None = None
+    scale_runs: list = field(default_factory=list)
+    scale_start: int | None = None
+    scale_move: tuple[int, int] | None = None
+    home: tuple[int, int] | None = None
+    near: tuple[int, int] | None = None
+    far: tuple[int, int] | None = None
+
+
 class MotorTestPage(QWidget):
     """Supervised controls for the sample-handler motor."""
 
@@ -204,6 +222,8 @@ class MotorTestPage(QWidget):
         self._workers: dict[str, _Worker] = {}
         self._status: MotorTestStatus | None = None
         self._capture_ok = True
+        self._cal = _Calibration()
+        self._cal_pending: str | None = None
         limits = window.config.motor_test
 
         outer = QVBoxLayout(self); outer.setContentsMargins(0, 0, 0, 0); outer.setSpacing(10)
@@ -215,7 +235,9 @@ class MotorTestPage(QWidget):
         self.refresh_button = button("Refresh", "secondary", tooltip="Read position and status again")
         self.refresh_button.clicked.connect(self.refresh_status)
         self.disconnect_button = button("Disconnect"); self.disconnect_button.clicked.connect(self.disconnect_motor)
-        for control in (self.refresh_button, self.disconnect_button, self.connect_button):
+        setup = button("Track setup", "tertiary", tooltip="All LabVIEW Set Up values for the sample handler")
+        setup.clicked.connect(lambda: self.window.show_page("Track setup"))
+        for control in (setup, self.refresh_button, self.disconnect_button, self.connect_button):
             self.header.add_action(control)
         self.connection_chip = self.header.add_chip(chip("Not connected"))
         self.motion_chip = self.header.add_chip(chip("Status not read"))
@@ -276,6 +298,7 @@ class MotorTestPage(QWidget):
         self.tabs.setDocumentMode(False)
         self.tabs.addTab(self._move_tab(), "Move")
         self.tabs.addTab(self._home_tab(), "Home and limits")
+        self.tabs.addTab(self._calibrate_tab(), "Calibrate track")
         self.tabs.addTab(self._stations_tab(), "Stations")
         self.tabs.addTab(self._expert_tab(limits), "Expert")
         self.tabs.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
@@ -337,7 +360,7 @@ class MotorTestPage(QWidget):
         self.station_choice = QComboBox(); self.station_choice.setMinimumWidth(200)
         go_station = button("Go to station"); go_station.clicked.connect(self.go_to_chosen_station)
         self.goto_cm = QDoubleSpinBox(); self.goto_cm.setDecimals(1); self.goto_cm.setSuffix(" cm")
-        self.goto_cm.setRange(0.0, self.window.config.track_geometry.track_length_cm)
+        self.goto_cm.setRange(*self.window.config.track_geometry.travel_cm)
         go_position = button("Go to position"); go_position.clicked.connect(self.go_to_position)
         goto_row.addWidget(_field("Station", self.station_choice))
         goto_row.addWidget(go_station, 0, Qt.AlignmentFlag.AlignBottom)
@@ -372,6 +395,290 @@ class MotorTestPage(QWidget):
         layout.addStretch()
         return tab
 
+    def _calibrate_tab(self) -> QWidget:
+        """Guided track calibration: LabVIEW's Set Up values from switch readings, one confirmed move at a time."""
+        tab = QWidget(); layout = QVBoxLayout(tab); layout.setContentsMargins(12, 12, 12, 12); layout.setSpacing(10)
+        layout.addWidget(_note(
+            "Measures LabVIEW's Scale (steps/cm), Track Length (\"the distance between limit switches\") and Home "
+            "Offset (\"the distance between the limit and home switch\"). Press the steps in order; each move asks "
+            "first and nothing runs on its own. Stop and Abort stay live. Positions are those of the tray reference "
+            "point: the home-end edge of the tray, from which LabVIEW measures every station and holder."
+        ))
+        grid = QGridLayout(); grid.setHorizontalSpacing(10); grid.setVerticalSpacing(8)
+        row = 0
+
+        def step(title: str, *widgets: QWidget, result: QLabel | None = None) -> None:
+            nonlocal row
+            caption = QLabel(title); caption.setObjectName("fieldLabel"); caption.setWordWrap(True)
+            grid.addWidget(caption, row, 0)
+            box = QHBoxLayout(); box.setSpacing(6)
+            for widget in widgets:
+                box.addWidget(widget)
+            box.addStretch()
+            grid.addLayout(box, row, 1)
+            if result is not None:
+                result.setObjectName("mutedNote"); result.setWordWrap(True)
+                grid.addWidget(result, row + 1, 1)
+                row += 1
+            row += 1
+
+        read_inputs = button("Read inputs here", tooltip="Read-only: VP and the VI input word. Nothing moves.")
+        read_inputs.clicked.connect(lambda: self._cal_action("baseline", self.refresh_status))
+        self.cal_baseline = QLabel("")
+        step("1. With the tray away from every switch, read the input bits (VI)", read_inputs, result=self.cal_baseline)
+
+        limits = self.window.config.motor_test
+        self.cal_scale_steps = _spin(max(1000, limits.min_relative_steps), limits.max_relative_steps,
+                                     min(10_000, limits.max_relative_steps), 1000, " steps")
+        away = button("Move away from home"); away.clicked.connect(lambda: self.cal_scale_move(AWAY_FROM_HOME))
+        toward = button("Move toward home"); toward.clicked.connect(lambda: self.cal_scale_move(TOWARD_HOME))
+        self.cal_ruler_cm = QDoubleSpinBox(); self.cal_ruler_cm.setRange(0.0, 1000.0); self.cal_ruler_cm.setDecimals(2)
+        self.cal_ruler_cm.setSuffix(" cm")
+        record = button("Record ruler reading"); record.clicked.connect(self.cal_record_ruler)
+        self.cal_scale = QLabel("")
+        step("2. Scale: move a known number of steps, read the travel off a ruler fixed beside the track; "
+             "do it in both directions", self.cal_scale_steps, away, toward, self.cal_ruler_cm, record,
+             result=self.cal_scale)
+
+        find_home = button("Find home (H1)", "primary"); find_home.clicked.connect(lambda: self._cal_action("home", self.home))
+        self.cal_home = QLabel("")
+        step("3. Find home: the controller counts from 0 at the home switch", find_home, result=self.cal_home)
+        near = button("Run to home-end limit"); near.clicked.connect(lambda: self._cal_action("near", lambda: self.slew(TOWARD_HOME)))
+        self.cal_near = QLabel("")
+        step("4. Run to the home-end limit switch", near, result=self.cal_near)
+        far = button("Run to far-end limit"); far.clicked.connect(lambda: self._cal_action("far", lambda: self.slew(AWAY_FROM_HOME)))
+        self.cal_far = QLabel("")
+        step("5. Run to the far-end limit switch", far, result=self.cal_far)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        layout.addWidget(_note(
+            "For the most precise limit reading do as LabVIEW's Find LS.vi: after the run, jog 1 cm back, set Slow "
+            "speed and run to the same limit again; the latest reading is kept. Then Find home again before "
+            "teaching stations on the Stations tab."
+        ))
+        self.cal_result = QLabel("")
+        self.cal_result.setWordWrap(True)
+        self.cal_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.cal_result)
+        actions = QHBoxLayout()
+        self.cal_save = button("Save to Translation Data", "primary")
+        self.cal_save.clicked.connect(self.save_calibration)
+        clear = button("Clear readings"); clear.clicked.connect(self.clear_calibration)
+        actions.addWidget(self.cal_save); actions.addWidget(clear); actions.addStretch()
+        layout.addLayout(actions)
+        layout.addStretch()
+        self._update_calibration()
+        return tab
+
+    # -- calibration steps (every move goes through _confirm) -------------
+
+    def _cal_action(self, name: str, action: Callable[[], None]) -> None:
+        """Run one step's existing operator-confirmed action and record its status read when it succeeds."""
+        if self.motor is None or self.busy:
+            return
+        self._cal_pending = name
+        action()
+        if not self.busy:
+            # Declined or refused: nothing was started, so nothing is recorded.
+            self._cal_pending = None
+
+    def _record_calibration(self, full: MotorTestStatus) -> None:
+        name, self._cal_pending = self._cal_pending, None
+        if name is None:
+            return
+        reading = (full.status.position, full.status.inputs)
+        if name == "baseline":
+            self._cal.baseline_vi = full.status.inputs
+        elif name == "scale":
+            self._cal.scale_move = (self._cal.scale_start, full.status.position)
+        elif name == "home":
+            if self.motor is None or not self.motor.homed:
+                return
+            self._cal.home = reading
+        else:
+            setattr(self._cal, name, reading)
+        self._update_calibration()
+
+    def cal_scale_move(self, direction: str) -> None:
+        if self._status is None or self.motor is None:
+            return
+        steps = self.cal_scale_steps.value() // 10 * 10
+        preset = self._speed()
+        try:
+            settings, speed_commands = self._speed_commands(preset)
+            commands = speed_commands + self.motor.relative_commands(steps, direction)
+        except ValueError as exc:
+            return self._fail(str(exc))
+        motor = self.motor
+        start = self._status.status.position
+        words = "toward home" if direction == TOWARD_HOME else "away from home"
+
+        def run(auth):
+            if settings is not None:
+                motor.apply_settings(settings, authorization=auth)
+            result = motor.move_relative(steps, direction, authorization=auth)
+            return (f"Moved {result.position - start:+d} steps {words} (VP {start:+d} to {result.position:+d}). "
+                    "Read the ruler and record it.")
+
+        self._cal.scale_start = start
+        self._cal_pending = "scale"
+        self._confirm(
+            f"Scale move {words}", commands,
+            f"Move {steps} steps {words} at {preset.label.lower()} speed from VP {start:+d}, for a ruler reading.", run,
+        )
+        if not self.busy:
+            self._cal_pending = None
+
+    def cal_record_ruler(self) -> None:
+        move = self._cal.scale_move
+        if move is None:
+            return self._fail("Make a scale move first, then enter the travel read off the ruler.")
+        try:
+            run = ScaleRun(move[0], move[1], self.cal_ruler_cm.value())
+        except ValueError as exc:
+            return self._fail(str(exc))
+        self._cal.scale_runs.append(run)
+        self._cal.scale_move = None
+        self.cal_ruler_cm.setValue(0.0)
+        self._update_calibration()
+
+    def clear_calibration(self) -> None:
+        self._cal = _Calibration()
+        self._cal_pending = None
+        self._update_calibration()
+
+    def _calibration_scale(self) -> tuple[float | None, str]:
+        geometry = self.window.config.track_geometry
+        if self._cal.scale_runs:
+            scale, both = average_scale(self._cal.scale_runs)
+            runs = len(self._cal.scale_runs)
+            return scale, f"ruler, {runs} move{'s' if runs > 1 else ''}" + ("" if both else ", one direction only")
+        if "steps_per_cm" in geometry.calibrated:
+            return geometry.steps_per_cm, "Scale already saved"
+        return None, ""
+
+    def _calibration_result(self) -> LimitCalibration | None:
+        scale, _ = self._calibration_scale()
+        cal = self._cal
+        if scale is None or cal.near is None or cal.far is None:
+            return None
+        home = cal.home[0] if cal.home is not None else 0
+        return LimitCalibration(scale, cal.near[0], cal.far[0], home)
+
+    def _bits_text(self, reading: tuple[int, int] | None) -> str:
+        if reading is None:
+            return "not read yet"
+        vp, vi = reading
+        text = f"VP {vp:+d}, VI {vi:08b}"
+        if self._cal.baseline_vi is not None:
+            bits = changed_bits(self._cal.baseline_vi, vi)
+            text += "; changed bit " + ", ".join(map(str, bits)) if bits else "; no input bit changed"
+        return text
+
+    def _update_calibration(self) -> None:
+        if not hasattr(self, "cal_result"):
+            return
+        cal = self._cal
+        self.cal_baseline.setText(
+            "not read yet" if cal.baseline_vi is None else f"VI {cal.baseline_vi:08b} away from the switches")
+        lines = [f"VP {run.vp_start:+d} to {run.vp_end:+d} ({run.steps:+d} steps) over {run.measured_cm:g} cm "
+                 f"= {run.scale:.3f} steps/cm" for run in cal.scale_runs]
+        scale, how = self._calibration_scale()
+        if cal.scale_move is not None:
+            lines.append(f"Moved VP {cal.scale_move[0]:+d} to {cal.scale_move[1]:+d}: enter the ruler travel and record it.")
+        if cal.scale_runs:
+            lines.append(f"Scale {scale:.3f} steps/cm ({how}).")
+        elif scale is not None:
+            lines.append(f"No ruler readings; the saved Scale {scale:g} steps/cm will be used.")
+        self.cal_scale.setText("\n".join(lines) or "No ruler readings yet.")
+        self.cal_home.setText(self._bits_text(cal.home))
+        self.cal_near.setText(self._bits_text(cal.near))
+        self.cal_far.setText(self._bits_text(cal.far))
+        try:
+            result = self._calibration_result()
+        except ValueError as exc:
+            result = None
+            self.cal_result.setText(f"Cannot compute: {exc}")
+        else:
+            if result is None:
+                missing = [name for name, value in (("Scale", scale), ("home-end limit", cal.near),
+                                                    ("far-end limit", cal.far)) if value is None]
+                self.cal_result.setText("Still needed: " + ", ".join(missing) + ".")
+            else:
+                geometry = self.window.config.track_geometry
+                text = [
+                    f"Track Length {result.track_length_cm:.2f} cm = |VP far {cal.far[0]:+d} - VP near {cal.near[0]:+d}| / "
+                    f"Scale {result.scale:.3f}",
+                    f"Home Offset {result.home_offset_cm:.2f} cm = |VP home {cal.home[0] if cal.home else 0:+d} - "
+                    f"VP near {cal.near[0]:+d}| / Scale",
+                    f"VP {'grows' if result.vp_away_sign > 0 else 'falls'} away from home: Pos/Neg = {result.vp_sign}"
+                    + ("" if result.vp_sign == geometry.vp_sign else f" (the config said {geometry.vp_sign})"),
+                ]
+                if cal.home is None:
+                    text.append("Home not found in this calibration: VP 0 is taken as the home switch.")
+                if result.home_offset_cm > result.track_length_cm / 2:
+                    text.append("Check: home is nearer the far-end limit than the home-end one. Were the runs in the "
+                                "right directions?")
+                if geometry.home_switch_kind == "limit":
+                    text.append("Home Switch Type is a limit switch: LabVIEW asks for Home Offset 2 cm in that case.")
+                bits = switch_bits(cal.baseline_vi, cal.home[1] if cal.home else None,
+                                   cal.near[1] if cal.near else None, cal.far[1] if cal.far else None)
+                if bits:
+                    text.append("Input bits: " + ", ".join(f"{name.replace('_', ' ')} {bit}" for name, bit in bits.items()))
+                elif cal.baseline_vi is None:
+                    text.append("Input bits: read the inputs away from the switches (step 1) to map them.")
+                else:
+                    text.append("Input bits: no unambiguous change; they stay unmapped.")
+                self.cal_result.setText("\n".join(text))
+        self.cal_save.setEnabled(self._calibration_safe_result() is not None)
+
+    def _calibration_safe_result(self) -> LimitCalibration | None:
+        try:
+            return self._calibration_result()
+        except ValueError:
+            return None
+
+    def save_calibration(self) -> bool:
+        result = self._calibration_safe_result()
+        if result is None:
+            self._fail("Finish the calibration steps first.")
+            return False
+        geometry = self.window.config.track_geometry
+        simulated = not self._is_live_session()
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        source = f"{'simulated SMC25 rehearsal' if simulated else 'Motor page calibration'} {stamp}"
+        text = (f"Save Track Length {result.track_length_cm:.2f} cm, Home Offset {result.home_offset_cm:.2f} cm, "
+                f"Scale {result.scale:.3f} steps/cm and Pos/Neg {result.vp_sign} to the Translation Data? "
+                "Nothing is sent to the motor.")
+        if simulated:
+            text += ("\n\nThese readings come from the simulated motor. They are saved for simulation and marked "
+                     "\"measured on the simulated motor\", so the instrument still asks for real measurements.")
+        if not self._ask("Save track calibration", text, ""):
+            return False
+        try:
+            updated = result.apply(geometry, source)
+        except ValueError as exc:
+            self._fail(str(exc))
+            return False
+        scale, how = self._calibration_scale()
+        if self._cal.scale_runs:
+            updated = updated.with_sources(steps_per_cm=f"{source}: {how}")
+        else:
+            updated = updated.with_sources(steps_per_cm=geometry.source("steps_per_cm") or source)
+        cal = self._cal
+        bits = switch_bits(cal.baseline_vi, cal.home[1] if cal.home else None,
+                           cal.near[1] if cal.near else None, cal.far[1] if cal.far else None)
+        if bits:
+            updated = replace(updated, calibrated=updated.calibrated | set(bits), **bits)
+            updated = updated.with_sources(**{name: f"{source}: VI bit change" for name in bits})
+        message = (f"Motor: track calibrated ({source}): Track Length {updated.track_length_cm:g} cm, "
+                   f"Home Offset {updated.home_offset_cm:g} cm, Scale {updated.steps_per_cm:.3f} steps/cm")
+        if not self.window.set_tray_geometry(updated, message):
+            self._fail("Not saved: wait for the track to stop.")
+            return False
+        self.result_label.setText(message)
+        return True
+
     def _stations_tab(self) -> QWidget:
         tab = QWidget(); layout = QVBoxLayout(tab); layout.setContentsMargins(12, 12, 12, 12); layout.setSpacing(8)
         scale_row = QHBoxLayout()
@@ -383,8 +690,14 @@ class MotorTestPage(QWidget):
         scale_row.addWidget(set_scale, 0, Qt.AlignmentFlag.AlignBottom)
         scale_row.addWidget(self.scale_flag, 1, Qt.AlignmentFlag.AlignBottom)
         layout.addLayout(scale_row)
-        self.stations = QTableWidget(0, 4)
-        self.stations.setHorizontalHeaderLabels(["Station", "Position (cm)", "Target (steps)", "Calibrated"])
+        layout.addWidget(_note(
+            "As LabVIEW's Track Utilities: move the tray (Move tab) until its reference point, the home-end edge "
+            "of the tray, sits at the station (the SQUID first: where the sensor reading of a point source is "
+            "largest), then press Set ... here. Find home first in this session so positions count from home. "
+            "Nothing is sent to the motor; the current VP is stored."
+        ))
+        self.stations = QTableWidget(0, 5)
+        self.stations.setHorizontalHeaderLabels(["Station (LabVIEW)", "IN", "cm", "steps", "Status"])
         configure_table(self.stations, row_height=30)
         self.stations.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.stations.setMinimumHeight(150)
@@ -393,7 +706,9 @@ class MotorTestPage(QWidget):
         self.station_wait = QCheckBox("Wait in the controller (GF)")
         self.station_wait.setToolTip("Expert: GF holds status replies until the move ends.")
         go = button("Go to selected"); go.clicked.connect(self.go_to_station)
-        teach = button("Set to current position", "primary"); teach.clicked.connect(self.teach_station)
+        teach = button("Set station here", "primary"); teach.clicked.connect(self.teach_station)
+        self.teach_button = teach
+        self.stations.itemSelectionChanged.connect(self._update_teach_button)
         edit = button("Edit position..."); edit.clicked.connect(self.edit_station)
         for widget in (teach, edit, go, self.station_wait):
             row.addWidget(widget)
@@ -437,6 +752,8 @@ class MotorTestPage(QWidget):
             ("Go To Home", "Go To Home.vi: M5000", (None, None, None, 5000)),
             ("Track Utilities Go", "Track Utilities.vi Go: M6000", (None, None, None, 6000)),
             ("Set ADV default", "Set ADV.vi default: A50 D50 M12000 (capped by motor_test.max_speed)", (50, 50, None, 12000)),
+            ("LabVIEW last move", "Registers LabVIEW left in the SMC25 (probe 2026-12-08): A50 D50 B1000 M5235 "
+             "(capped by motor_test.max_speed)", LABVIEW_LAST_PROFILE),
         ):
             control = button(name, "tertiary", tooltip=tip)
             control.clicked.connect(lambda _=False, v=values: self._preset(*v))
@@ -552,19 +869,45 @@ class MotorTestPage(QWidget):
         steps = round(cm * self.window.config.track_geometry.steps_per_cm / 10) * 10
         return max(limits.min_relative_steps, min(limits.max_relative_steps, steps))
 
+    def _update_teach_button(self) -> None:
+        if not hasattr(self, "teach_button"):
+            return
+        row = self.stations.currentRow()
+        stations = self.window.config.track_geometry.stations
+        name = stations[row].name if 0 <= row < len(stations) else "station"
+        self.teach_button.setText(f"Set {name} here")
+
     def _load_stations(self):
         geometry = self.window.config.track_geometry
         self.scale.setValue(geometry.steps_per_cm)
         calibrated = "steps_per_cm" in geometry.calibrated
         self.scale_flag.setText("Calibrated" if calibrated else "Not calibrated: station targets are placeholders")
+        selected = self.stations.currentRow()
         self.stations.setRowCount(len(geometry.stations))
         for row, station in enumerate(geometry.stations):
+            source = geometry.source(f"station:{station.name}")
+            if not station.calibrated:
+                status = "Placeholder"
+            elif geometry.measured_on_simulator(f"station:{station.name}"):
+                status = "Simulated"
+            else:
+                status = "Taught"
             values = (
-                station.name, f"{station.position_cm:.2f}", str(cm_to_steps(station.position_cm, geometry)),
-                "Yes" if station.calibrated else "No",
+                STATION_LABELS[station.kind], f"{inches(station.position_cm):.2f}", f"{station.position_cm:.2f}",
+                str(cm_to_steps(station.position_cm, geometry)), status,
             )
             for col, text in enumerate(values):
-                self.stations.setItem(row, col, QTableWidgetItem(text))
+                item = QTableWidgetItem(text)
+                if source:
+                    item.setToolTip(source)
+                self.stations.setItem(row, col, item)
+        if selected >= 0:
+            self.stations.selectRow(selected)
+        self._update_teach_button()
+        low, high = geometry.travel_cm
+        if hasattr(self, "goto_cm"):
+            # Go to position covers the travel between the limit switches, nothing beyond.
+            self.goto_cm.setRange(low, high)
         current = self.station_choice.currentText() if hasattr(self, "station_choice") else ""
         if hasattr(self, "station_choice"):
             self.station_choice.blockSignals(True)
@@ -685,7 +1028,8 @@ class MotorTestPage(QWidget):
             transport = PySerialTransport(profile)
             provenance = Provenance.LIVE
         else:
-            transport = SimulatedSmc25()
+            # Switches where the Translation Data puts them, so calibration can be rehearsed.
+            transport = SimulatedSmc25.from_geometry(self.window.config.track_geometry)
             provenance = Provenance.SIMULATED
         session = object()
         store = self.window.instrument_state
@@ -719,6 +1063,8 @@ class MotorTestPage(QWidget):
         self.motor = None
         self._session = None
         self._status = None
+        # Readings belong to one controller session's counter.
+        self.clear_calibration()
         self.ready.setChecked(False)
         for label in self.readouts.values():
             label.setText("Not read")
@@ -826,12 +1172,35 @@ class MotorTestPage(QWidget):
         )
         self._confirm(title, commands, f"{description}{reference}", run)
 
+    def _target_problem(self, position_cm: float, what: str, station=None) -> str:
+        """Why a Go to target must not be sent, or "".
+
+        Never beyond a limit switch. On the live motor the target must also
+        rest on measured values: Scale, Track Length, Home Offset, Pos/Neg and,
+        for a station, its taught position.
+        """
+        geometry = self.window.config.track_geometry
+        problem = geometry.travel_problem(position_cm, what)
+        if problem or not self._is_live_session():
+            return problem
+        labels = [SETUP_FIELD[name].labview for name in ("steps_per_cm", "track_length_cm", "home_offset_cm", "vp_sign")
+                  if not entered(geometry, name)]
+        if station is not None and not (station.calibrated and not geometry.measured_on_simulator(f"station:{station.name}")):
+            labels.append(f"{station.name} position (teach it on the Stations tab)")
+        if labels:
+            return (f"{what} rests on placeholder values: " + "; ".join(labels)
+                    + ". Calibrate the track (Calibrate track tab) first, or jog the tray.")
+        return ""
+
     def go_to_chosen_station(self) -> None:
         name = self.station_choice.currentData()
         geometry = self.window.config.track_geometry
         station = next((s for s in geometry.stations if s.name == name), None)
         if station is None:
             return self._fail("Choose a station first.")
+        problem = self._target_problem(station.position_cm, f"Go to {station.name}", station)
+        if problem:
+            return self._fail(problem)
         target = cm_to_steps(station.position_cm, geometry)
         self._go_to(
             target, f"Go to {station.name}",
@@ -840,6 +1209,9 @@ class MotorTestPage(QWidget):
 
     def go_to_position(self) -> None:
         cm = self.goto_cm.value()
+        problem = self._target_problem(cm, f"Go to {cm:.1f} cm")
+        if problem:
+            return self._fail(problem)
         target = cm_to_steps(cm, self.window.config.track_geometry)
         self._go_to(target, f"Go to {cm:.1f} cm", f"Move the tray to {cm:.1f} cm at {self._speed().label.lower()} speed.")
 
@@ -897,6 +1269,9 @@ class MotorTestPage(QWidget):
         station = self._selected_station()
         if station is None:
             return
+        problem = self._target_problem(station.position_cm, f"Go to {station.name}", station)
+        if problem:
+            return self._fail(problem)
         target = cm_to_steps(station.position_cm, self.window.config.track_geometry)
         self._go_to(
             target, f"Go to {station.name}", f"Move the tray to {station.name} at {station.position_cm:.1f} cm "
@@ -911,17 +1286,30 @@ class MotorTestPage(QWidget):
 
     def teach_station(self) -> None:
         station = self._selected_station()
-        if station is None or self._status is None:
+        if station is None or self._status is None or self.motor is None:
             return
+        if not self.motor.homed:
+            return self._fail("Find home first in this session, so the position counts from the home switch "
+                              "(Track Utilities stores positions from home).")
         geometry = self.window.config.track_geometry
-        position_cm = round(steps_to_cm(self._status.status.position, geometry), 3)
+        vp = self._status.status.position
+        position_cm = round(steps_to_cm(vp, geometry), 3)
+        problem = geometry.travel_problem(position_cm, station.name)
+        if problem:
+            return self._fail(problem)
+        simulated = not self._is_live_session()
+        note = "" if "steps_per_cm" in geometry.calibrated else (
+            " The Scale is still a placeholder, so this cm value will be wrong; calibrate the track first.")
         if self._ask(
-            "Set station position",
-            f"Store {station.name} at {position_cm} cm (the current position, {self._status.status.position:+d} steps)? "
-            "Nothing is sent to the motor.", "",
+            f"Set {station.name} here",
+            f"Store {station.name} at {position_cm} cm ({inches(position_cm):.2f} IN, VP {vp:+d}): the tray reference "
+            f"point is at the station now. Nothing is sent to the motor.{note}", "",
         ):
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+            source = f"{'simulated SMC25 rehearsal' if simulated else 'taught on the Motor page'} {stamp}, VP {vp:+d}"
             try:
-                self._set_geometry(geometry.with_station(station.name, position_cm), f"Motor: {station.name} set to {position_cm} cm")
+                updated = geometry.with_station(station.name, position_cm).with_sources(**{f"station:{station.name}": source})
+                self._set_geometry(updated, f"Motor: {station.name} set to {position_cm} cm")
             except ValueError as exc:
                 self._fail(str(exc))
 
@@ -935,7 +1323,9 @@ class MotorTestPage(QWidget):
         )
         if ok:
             try:
-                self._set_geometry(geometry.with_station(station.name, value), f"Motor: {station.name} set to {value} cm")
+                updated = geometry.with_station(station.name, value).with_sources(
+                    **{f"station:{station.name}": f"entered on the Motor page {datetime.now():%Y-%m-%d %H:%M}"})
+                self._set_geometry(updated, f"Motor: {station.name} set to {value} cm")
             except ValueError as exc:
                 self._fail(str(exc))
 
@@ -1003,6 +1393,12 @@ class MotorTestPage(QWidget):
         def run(auth):
             return f"Position register set: VP {self.motor.set_position_register(value, authorization=auth)}."
 
+        if any((self._cal.home, self._cal.near, self._cal.far, self._cal.scale_runs)):
+            if not self._ask("Set position register", "Z moves the counter: the calibration readings taken so far "
+                             "would no longer match. Clear them and continue?", ""):
+                return
+            self.clear_calibration()
+
         self._confirm(
             "Set position register", commands,
             f"Overwrite the position counter with {value}. No travel; the home reference is cleared.", run,
@@ -1050,6 +1446,10 @@ class MotorTestPage(QWidget):
         self._capture_ok &= ok
         if status is not None:
             self._show_status(status)
+        if ok and status is not None and self._cal_pending is not None:
+            self._record_calibration(status)
+        elif not ok:
+            self._cal_pending = None
         if not ok and self._status is None and self.motor is not None and not self.motor.transport.is_open:
             message = f"Could not connect: {message}"
         text = message if ok else f"Failed: {message}"

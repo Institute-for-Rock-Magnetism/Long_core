@@ -228,6 +228,25 @@ class IrmDatabase:
         return len(rows)
 
 
+_SYSTEM_DATABASES = {"information_schema", "performance_schema", "mysql", "sys"}
+
+
+def _databases_for_login(pyodbc: Any, parts: list[str], timeout_s: int) -> list[str] | None:
+    """Databases a MySQL login may open, signing in with no default database; None if unknown."""
+    try:
+        connection = pyodbc.connect(";".join([*parts, "DATABASE="]), timeout=timeout_s, autocommit=True)
+    except Exception:
+        return None
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SHOW DATABASES")
+        return sorted(str(row[0]) for row in cursor.fetchall() if str(row[0]).lower() not in _SYSTEM_DATABASES)
+    except Exception:
+        return None
+    finally:
+        connection.close()
+
+
 def open_odbc(settings: IrmDatabaseSettings, password: str, *, timeout_s: int = 10) -> IrmDatabase:
     """Open the live database over ODBC, as DB Tools Open Connection did."""
     try:
@@ -245,6 +264,12 @@ def open_odbc(settings: IrmDatabaseSettings, password: str, *, timeout_s: int = 
         connection = pyodbc.connect(";".join(parts), timeout=timeout_s, autocommit=False)
     except Exception as exc:
         message = str(exc)
+        if "(1044)" in message:
+            # The login was accepted but may not open the configured database
+            # (MySQL error 1044). Say which databases it can open (read-only).
+            usable = _databases_for_login(pyodbc, parts, timeout_s)
+            if usable is not None:
+                message += f" Databases this login can open: {', '.join(usable) or 'none'}."
         if password:
             message = message.replace(password, "***")
         raise IrmDatabaseError(message) from exc
