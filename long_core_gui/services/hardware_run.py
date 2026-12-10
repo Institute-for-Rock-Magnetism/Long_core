@@ -763,6 +763,10 @@ class HardwareRunExecutor:
             "subject": params.get("subject", SUBJECT_SAMPLE),
             "measurement_mode": params.get("measurement_mode", params.get("mode")),
             "daq_type": action.daq_type.value,
+            # Groups the measurement's backgrounds and readings for the correction
+            # chain (services/run_processing.py).
+            "measurement_id": params.get("measurement_id"),
+            "tray_name": params.get("tray_name"),
             "background_index": background_index,
             "position_cm": position_cm,
             "holder": holder,
