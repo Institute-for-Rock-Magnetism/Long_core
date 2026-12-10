@@ -129,10 +129,13 @@ def test_rem_prop_rows_average_readings_and_follow_treatments():
     rows = rem_prop_rows(run, results, IrmDatabaseSettings())
     assert [r.values["Meas Type"] for r in rows] == ["NRM", "AF"]
     first, second = rows[0].values, rows[1].values
-    assert (first["Mx"], first["My"], first["Mz"], first["N meas"]) == (2.0, 0.0, 2.5, 2)
+    # emu readings are written in Am2 (the database is SI): 1 emu = 1e-3 Am2.
+    assert (first["Mx"], first["My"], first["Mz"]) == pytest.approx((2.0e-3, 0.0, 2.5e-3))
+    assert first["N meas"] == 2 and first["Meas position"] == 0.0  # cm
     assert first["SpecOwner"] == "demo" and first["Tmax or AF max"] is None and second["Tmax or AF max"] == 10.0
+    assert (first["Meas Code"], second["Meas Code"]) == (1, 1)  # NRM, then AF demag of the NRM
     # Specimen +X points east (azimuth 90, plunge 0): geographic east carries Mx.
-    assert first["M_E"] == pytest.approx(2.0) and abs(first["M_N"]) < 1e-9
+    assert first["M_E"] == pytest.approx(2.0e-3) and abs(first["M_N"]) < 1e-12
     assert first["Dec"] == pytest.approx(90.0)
     assert first["J (Am2/kg or A/m)"] == pytest.approx(first["Moment"] / 0.02) and first["norm area or mass"] == "mass"
     assert first["Date"] and first["Inst Code"] == "2G long core"
@@ -244,3 +247,105 @@ def test_login_without_access_to_the_database_says_which_it_can_open(monkeypatch
         "It can open: irm_production. To use one, add ;DATABASE=<name> to the connection"
         " in Database > Connection settings."
     )
+
+
+def test_raw_records_keep_their_log_keys():
+    # Rows written before positions moved to cm must still be recognised as written.
+    run, results = _run(SampleMetadata(sample_id="BX-101"))
+    assert [r.key for r in rem_prop_rows(run, results, IrmDatabaseSettings())] == [
+        "abc123def:BX-101:5:0.0", "abc123def:BX-101:12:0.0"]
+
+
+def _processed(sample_id, daq_type, position, x, *, bkg1=10.0, n=3, mode="Continuous", **extra):
+    """A domain/processing.py row (READING_KEYS + PROCESSED_KEYS), moments in emu."""
+    row = {
+        "run_id": "r1", "sample_id": sample_id, "subject": "SAMPLE", "measurement_mode": mode,
+        "daq_type": daq_type, "background_index": None, "position_cm": position, "holder": None,
+        "n_averaged": n, "x": x + 1.0, "y": 0.0, "z": 0.0, "x_std": 0.0, "y_std": 0.0, "z_std": 0.0,
+        "elapsed_s": 20.0, "timestamp": "2026-12-08T15:00:00+00:00",
+        "x_drift": 0.5, "y_drift": 0.0, "z_drift": 0.0, "x_tray": 0.5, "y_tray": 0.0, "z_tray": 0.0,
+        "x_corr": x, "y_corr": 0.0, "z_corr": 0.0, "drift_corrected": True, "tray_corrected": True,
+        "bkg1_elapsed_s": bkg1, "intensity": None, "inc_unrotated": 0.0, "dec_unrotated": 0.0,
+        "inc_sample": None, "dec_sample": None,
+    }
+    row.update(extra)
+    return row
+
+
+def _continuous_plan(sample, treatments):
+    from long_core_gui.domain.models import ContinuousMeasurementParameters
+
+    steps = tuple(
+        QueueStep(
+            sample=sample, measurement_type=MeasurementType.MAGNETIC_MOMENT, treatment_type=treatment,
+            treatment_order=TreatmentOrder.BEFORE_MEASUREMENT, measurement_mode=MeasurementMode.CONTINUOUS,
+            treatment_value=value, continuous=ContinuousMeasurementParameters(),
+        )
+        for treatment, value in treatments
+    )
+    return QueuePlan(steps, HomingPolicy.EVERY_RUN)
+
+
+def test_continuous_processed_rows_give_one_row_per_position_in_cm_and_am2():
+    sample = SampleMetadata(sample_id="UC-1", owner="demo", length_cm=1.0)
+    plan = _continuous_plan(sample, [(TreatmentType.NONE, None), (TreatmentType.DEGAUSS_XYZ, 20.0)])
+    background = dict(_processed(None, "Background", None, 9.0), background_index=1)
+    first = [_processed("UC-1", t, p, 2.0e-6) for t, p in (("Leader", -0.5), ("Sample", 0.0), ("Sample", 0.5), ("Trailer", 1.5))]
+    second = [_processed("UC-1", "Sample", p, 1.0e-6, bkg1=99.0, intensity=4.0e-6) for p in (0.0, 0.5)]
+    run = {"run_id": "r1", "plan": plan.to_dict(), "run_number": 7}
+    rows = rem_prop_rows(run, [background, *first, background, *second], IrmDatabaseSettings())
+    values = [r.values for r in rows]
+    # Every scan position is a row, leader and trailer included; backgrounds give none.
+    assert [v["Meas position"] for v in values] == [-0.5, 0.0, 0.5, 1.5, 0.0, 0.5]
+    # The corrected moment (x_corr, not the raw mean), converted emu -> Am2.
+    assert values[1]["Mx"] == pytest.approx(2.0e-9) and values[1]["Moment"] == pytest.approx(2.0e-9)
+    assert values[4]["Moment"] == pytest.approx(1.0e-9)
+    assert all(v["N meas"] == 3 and v["Run number"] == 7 and v["core offset (cm)"] == 0.0 for v in values)
+    # Bkgnd #1 time tells the two measurements apart: NRM, then AF 20 mT (AF demag of the NRM).
+    assert [v["Tmax or AF max"] for v in values] == [None] * 4 + [20.0] * 2
+    assert [v["Meas Code"] for v in values] == [1] * 6
+    # processing.py intensity (emu/cm3) -> A/m, normalised by area for a continuous run.
+    assert values[4]["J (Am2/kg or A/m)"] == pytest.approx(4.0e-3) and values[4]["norm area or mass"] == "area"
+    assert values[0]["Drift ratio"] is None
+    assert len({r.key for r in rows}) == 6 and rows[0].key == "r1:UC-1:m0:-0.5cm"
+
+
+def test_processed_rows_without_markers_split_on_a_repeated_position():
+    plan = _continuous_plan(SampleMetadata(sample_id="UC-1"), [(TreatmentType.NONE, None), (TreatmentType.IRM, 100.0)])
+    rows = [_processed("UC-1", "Sample", p, 1.0, bkg1=None) for p in (0.0, 1.0, 0.0, 1.0)]
+    out = rem_prop_rows({"run_id": "r1", "plan": plan.to_dict()}, rows, IrmDatabaseSettings())
+    assert [r.values["Meas Type"] for r in out] == ["NRM", "NRM", "IRM", "IRM"]
+    assert [r.values["Meas Code"] for r in out] == [1, 1, 7, 7]
+
+
+def test_processed_sample_rotated_direction_is_used():
+    rows = [_processed("UC-1", "Sample", 0.0, 1.0, inc_sample=30.0, dec_sample=-90.0)]
+    value = rem_prop_rows({"run_id": "r1"}, rows, IrmDatabaseSettings())[0].values
+    assert (value["Dec"], value["Inc"]) == pytest.approx((270.0, 30.0))
+    north, east, down = value["M_N"], value["M_E"], value["M_V"]
+    assert (north**2 + east**2 + down**2) ** 0.5 == pytest.approx(value["Moment"])
+    assert east < 0 and down > 0 and abs(north) < 1e-15
+
+
+def test_measurement_codes_follow_the_last_remanence_given():
+    from long_core_gui.services.irm_database import measurement_code
+
+    assert measurement_code(TreatmentType.NONE) == 1
+    assert measurement_code(TreatmentType.FURNACE) == 1
+    assert measurement_code(TreatmentType.IRM) == 7
+    assert measurement_code(TreatmentType.DEGAUSS_XYZ, [TreatmentType.IRM]) == 8
+    assert measurement_code(TreatmentType.DEGAUSS_Z, [TreatmentType.ARM_AXIAL, TreatmentType.DEGAUSS_Z]) == 5
+    assert measurement_code(TreatmentType.ARM_AXIAL) is None  # Hac or Hdc series: not derivable
+    assert measurement_code(TreatmentType.DEGAUSS_XYZ, [TreatmentType.PAUSE]) is None
+
+
+def test_results_table_names_are_named_constants():
+    from long_core_gui.services.irm_database import (
+        IRM_DBVIEW_COLUMNS, IRM_DBVIEW_RESULTS_TABLE, LABVIEW_RESULTS_TABLE,
+    )
+
+    assert LABVIEW_RESULTS_TABLE == IrmDatabaseSettings().results_table == "rem_prop"
+    assert IRM_DBVIEW_RESULTS_TABLE == "irm_remanence_measurements"
+    assert set(IRM_DBVIEW_COLUMNS) <= set(REM_PROP_COLUMNS)
+    assert IRM_DBVIEW_COLUMNS["Moment"] == "moment[Am2]"
+    assert IRM_DBVIEW_COLUMNS["Meas position"] == "measurement_position[cm]"
