@@ -354,7 +354,9 @@ class RunEngine(QObject):
         worker.failed.connect(self.failed)
         worker.finished.connect(self._record_completion)
         worker.finished.connect(thread.quit, Qt.ConnectionType.DirectConnection)
-        thread.finished.connect(worker.deleteLater)
+        # The worker has no Qt parent, so Python owns it: _cleanup drops it after
+        # the thread has stopped. A deleteLater here as well raced that drop and
+        # could delete the worker twice (access violation in the test suite).
         thread.finished.connect(self._cleanup)
         thread.finished.connect(thread.deleteLater)
         if self._state_store is not None:
@@ -392,6 +394,9 @@ class RunEngine(QObject):
 
     @Slot()
     def _cleanup(self) -> None:
+        if self._thread is not None:
+            # finished is emitted from the worker thread just before it exits.
+            self._thread.wait(2000)
         self._worker = None
         self._thread = None
         self.state = self._terminal_state

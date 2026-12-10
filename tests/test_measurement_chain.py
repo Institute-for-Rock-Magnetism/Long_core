@@ -183,3 +183,87 @@ def test_simulated_run_emits_one_averaged_record_per_position():
     assert abs(middle["z"]) > 10 * abs(leader["z"])
     elapsed = [r["elapsed_s"] for r in records]
     assert elapsed == sorted(elapsed)
+
+
+# ------------------------------------------------------------ main window
+
+import logging
+import tempfile
+import unittest
+from pathlib import Path
+
+from PySide6.QtCore import QSettings
+
+from long_core_gui.infrastructure.config import ApplicationConfig
+from long_core_gui.services.storage import WorkspaceRepository
+from long_core_gui.ui.main_window import MainWindow
+
+
+class ChainWindowTests(unittest.TestCase):
+    def setUp(self):
+        from unittest import mock
+        self.temp = tempfile.TemporaryDirectory()
+        self.repo = WorkspaceRepository(Path(self.temp.name) / "data")
+        self.dialogs = []
+        for name in ("warning", "critical", "information", "question"):
+            patcher = mock.patch(f"long_core_gui.ui.main_window.QMessageBox.{name}",
+                                 side_effect=lambda *a, **k: self.dialogs.append(a[1:3]))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def make_window(self, **config):
+        settings = QSettings(str(Path(self.temp.name) / "ui.ini"), QSettings.Format.IniFormat)
+        window = MainWindow(ApplicationConfig(simulation_speed=1000, **config), self.repo,
+                            logging.getLogger("test_chain"), settings=settings)
+        window.config_path = Path(self.temp.name) / "config" / "application.json"
+        self.window = window
+        geometry = window.config.track_geometry.with_holders(5.0, 10.0, 3)
+        window.set_tray_geometry(geometry)
+        return window
+
+    def tearDown(self):
+        for engine in (self.window.engine, self.window.motion):
+            if engine.active:
+                engine.abort()
+                pump_until(lambda: not engine.active)
+        self.window.close()
+        self.temp.cleanup()
+
+    def test_tray_scan_is_stored_and_tray_corrected_runs_subtract_it(self):
+        window = self.make_window(measurement=MeasurementSettings(drift_corrected=True))
+        self.assertTrue(window.start_tray_scan(), self.dialogs)
+        pump_until(lambda: not window.engine.active, timeout=30)
+        self.assertEqual(window.engine.state, "Completed")
+        scan = window.tray_scan()
+        self.assertIsNotNone(scan)
+        self.assertEqual([p[0] for p in scan.points], [5.0, 15.0, 25.0])
+        self.assertTrue(scan.drift_corrected and scan.source == "simulated")
+
+        from dataclasses import replace
+        window.config = replace(window.config, measurement=MeasurementSettings(drift_corrected=True, tray_corrected=True))
+        window.queue_steps = [disc("A", 1), disc("B", 2)]
+        window.refresh_all()
+        window.start_run()
+        pump_until(lambda: not window.engine.active, timeout=30)
+        self.assertEqual(window.engine.state, "Completed", self.dialogs)
+        samples = [r for r in window.results if r["daq_type"] == "Sample" and r["run_id"] == window.engine.run_id]
+        self.assertEqual([r["holder"] for r in samples], [1, 2])
+        self.assertEqual(self.dialogs, [])
+        for record in samples:
+            tray_x = dict((p[0], p[1]) for p in scan.points)[record["position_cm"]]
+            self.assertTrue(record["tray_corrected"] and record["drift_corrected"])
+            self.assertAlmostEqual(record["x_tray"], tray_x)
+            self.assertAlmostEqual(record["x_corr"], record["x"] - record["x_drift"] - record["x_tray"])
+            self.assertEqual(record["tray_taken_at"], scan.taken_at)
+        dat = list((Path(self.temp.name) / "data" / "dat").glob("*.DAT"))
+        self.assertEqual(len(dat), 1)
+        lines = dat[0].read_bytes().split(b"\r\n")
+        self.assertTrue(lines[0].startswith(b"Sample ID\t"))
+        self.assertEqual(sum(1 for line in lines[1:] if line), 2)
+
+    def test_tray_corrected_run_needs_a_scan(self):
+        window = self.make_window(measurement=MeasurementSettings(tray_corrected=True))
+        window.queue_steps = [disc("A", 1)]
+        with self.assertRaises(DomainValidationError) as raised:
+            window.build_run_actions()
+        self.assertIn("no empty-tray scan", str(raised.exception))

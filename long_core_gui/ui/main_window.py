@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QStackedWidget, QStatusBar, QVBoxLayout, QWidget,
 )
 
+from ..services import run_processing
+from ..services.dat_writer import treatment_columns, write_dat
 from ..domain import Action, ActionBuilder, ActionOpcode, DomainValidationError, HomingPolicy, MoveTarget, QueuePlan, QueueStep
 from ..domain.tray import TrayTarget, TrayTargetKind, is_tray_run, tray_steps
 from ..domain.track_setup import missing_setup
@@ -446,8 +448,11 @@ class MainWindow(QMainWindow):
                                "Center Separation are measured and saved", logging.WARNING)
         self.log_event(f"Built {len(actions)} actions for {len(steps)} queue step(s)")
         run_page.progress.setValue(0)
+        self._run_steps = {step.sample.sample_id: (number, step) for number, step in enumerate(steps, start=1)}
+        self._run_tray_scan = self.tray_scan() if self.config.measurement.tray_corrected else None
         self.engine.start(actions)
-        self._run_record = {"run_id": self.engine.run_id, "state": "Running", "started_at": datetime.now().astimezone().isoformat(), "plan": QueuePlan(steps, self.homing).to_dict(), "actions": len(actions), "mode": "simulation"}
+        self._run_record = {"run_id": self.engine.run_id, "state": "Running", "kind": "sample",
+                            "measurement": self.config.measurement.to_dict(), "started_at": datetime.now().astimezone().isoformat(), "plan": QueuePlan(steps, self.homing).to_dict(), "actions": len(actions), "mode": "simulation"}
         if is_tray_run(steps):
             # Which tray type (and LabVIEW Tray #) the holder positions came from.
             self._run_record["tray"] = self.config.tray.to_dict()
@@ -685,8 +690,108 @@ class MainWindow(QMainWindow):
 
     def _on_measurement(self, record: dict[str, object]) -> None:
         self.results.append(record)
+        if record.get("daq_type") == "Background" and record.get("background_index") == 2:
+            self._process_measurement(record)
         if self.current_page_name in ("Plots", "Overview"):
             self.pages[self.current_page_name].refresh()
+
+    def _process_measurement(self, closing: dict[str, object]) -> None:
+        """Long Core Data Processor: correct a measurement once its Bkgnd #2 is in."""
+        key = run_processing.group_key(closing)
+        if key is None or closing.get("subject") == "TRAY":
+            return
+        group = run_processing.group_records(self.results, key)
+        steps = getattr(self, "_run_steps", {})
+
+        def metadata_for(sample_id):
+            entry = steps.get(sample_id)
+            return entry[1].sample if entry else None
+
+        problems = run_processing.process_group(
+            group, self.config.measurement, tray_scan=getattr(self, "_run_tray_scan", None),
+            metadata_for=metadata_for,
+        )
+        for problem in problems:
+            self.log_event(f"Not corrected: {problem}", logging.WARNING)
+
+    def start_tray_scan(self) -> bool:
+        """Scan the empty active tray (Tray Information.vi); the result corrects later runs.
+
+        Runs in simulation like every run until the hardware executor is
+        enabled; a simulated scan is marked so and never corrects hardware data.
+        """
+        if self.engine.active or self.motion.active:
+            QMessageBox.information(self, "Busy", "Wait for the run or the track to stop first.")
+            return False
+        geometry = self.config.track_geometry
+        tray = self.config.active_tray
+        try:
+            actions = ActionBuilder().build_tray_scan(geometry, self.config.measurement, tray, self.homing)
+            if not self._homes_first(actions):
+                actions = self._homing_actions("pre-run home") + actions
+            check_run_travel(actions, geometry)
+        except Exception as exc:
+            QMessageBox.warning(self, "Cannot scan the tray", str(exc))
+            return False
+        self._run_steps = {}
+        self._run_tray_scan = None
+        self.engine.start(actions)
+        self._run_record = {
+            "run_id": self.engine.run_id, "state": "Running", "kind": "tray scan", "tray_name": tray,
+            "started_at": datetime.now().astimezone().isoformat(), "actions": len(actions), "mode": "simulation",
+            "measurement": self.config.measurement.to_dict(), "tray": self.config.tray.to_dict(),
+        }
+        self.log_event(f"Empty-tray scan of the {tray}: {len(actions)} actions")
+        self.refresh_all()
+        self.show_page("Run")
+        return True
+
+    def _store_tray_scan(self, run_id: str, tray_name: str) -> None:
+        geometry = self.config.track_geometry
+        records = [r for r in self.results if r.get("run_id") == run_id]
+        try:
+            scan = run_processing.tray_scan_from_records(
+                records, tray_name, source="simulated", sample_interval_cm=geometry.sample_interval_cm,
+                leader_cm=geometry.leader_length_cm, trailer_cm=geometry.trailer_length_cm,
+            )
+            self.repository.save_tray_scan(scan)
+        except (DomainValidationError, OSError, ValueError) as exc:
+            self.log_event(f"Tray scan not stored: {exc}", logging.ERROR)
+            QMessageBox.warning(self, "Tray scan not stored", str(exc))
+            return
+        self.log_event(f"Stored the empty-tray scan of the {tray_name}: {len(scan.points)} positions, "
+                       f"{'drift corrected' if scan.drift_corrected else 'not drift corrected'}")
+
+    def _write_dat(self, run_id: str) -> None:
+        """Long Core Header/Data Writer: one tab-separated .DAT file per run, LabVIEW columns."""
+        rows = [r for r in self.results if r.get("run_id") == run_id and r.get("x_corr") is not None]
+        if not rows:
+            return
+        geometry = self.config.track_geometry
+        steps = getattr(self, "_run_steps", {})
+        base = {"Leader length": geometry.leader_length_cm, "Trailer length": geometry.trailer_length_cm,
+                "Settling time": geometry.delay_after_move_s}
+
+        def context(row):
+            values = dict(base)
+            entry = steps.get(row.get("sample_id"))
+            if entry:
+                number, step = entry
+                values["Run #"] = number
+                if step.sample.volume_cc:
+                    values["Volume"] = step.sample.volume_cc
+                values.update(treatment_columns(step.treatment_type, step.treatment_value))
+            return values
+
+        started = (self._run_record or {}).get("started_at", "")[:19].replace(":", "").replace("-", "")
+        path = Path(self.repository.directory) / "dat" / f"{started or 'run'}_{run_id[:8]}.DAT"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_dat(path, rows, context, save_leader_trailer=not self.config.measurement.strip_leader_trailer)
+        except (OSError, ValueError) as exc:
+            self.log_event(f"Could not write the .DAT file: {exc}", logging.ERROR)
+            return
+        self.log_event(f"Wrote {path.name} ({len(rows)} rows)")
 
     def _on_progress(self, current: int, total: int) -> None:
         self.instrument_state.publish_queue(expected_action=current, completed_actions=current)
@@ -709,13 +814,18 @@ class MainWindow(QMainWindow):
         self.status_run.setText(f"Run {state.lower()}")
         if state == "Completed":
             self.pages["Run"].clear_highlight()
+        if self._run_record and state == "Completed":
+            if self._run_record.get("kind") == "tray scan":
+                self._store_tray_scan(self._run_record["run_id"], self._run_record["tray_name"])
+            else:
+                self._write_dat(self._run_record["run_id"])
         if self._run_record:
             self._run_record.update(state=state, finished_at=datetime.now().astimezone().isoformat())
             try:
                 self.repository.save_run(self._run_record, self.results)
             except OSError as exc:
                 self.log_event(f"Could not save run record: {exc}", logging.ERROR)
-            finished_run = self._run_record["run_id"]
+            finished_run = self._run_record["run_id"] if self._run_record.get("kind") != "tray scan" else None
             self._run_record = None
         else:
             finished_run = None
