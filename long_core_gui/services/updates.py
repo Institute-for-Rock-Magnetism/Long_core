@@ -12,8 +12,9 @@ from long_core_gui.labupdate.qt import Updater
 
 
 REPO = "Institute-for-Rock-Magnetism/Long_core"
-# Paste the minisign/Tauri public key here before the first release.
-PUBLIC_KEY = ""
+# Release signing key (tools/release_signing.py, made 2026-12-10). The private
+# key stays outside the repository, on the release machine; see docs/releases.md.
+PUBLIC_KEY = "RWSk43y1Ud1sW+Mp8XMFLkuJVYEamteSzWDTaEWwY8VZ+/4jNcgZ6qyn"
 
 
 def update_config() -> UpdateConfig:

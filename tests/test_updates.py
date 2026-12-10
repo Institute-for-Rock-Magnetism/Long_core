@@ -306,8 +306,8 @@ def test_create_application_wires_source_updater(monkeypatch, tmp_path, prefs, s
     monkeypatch.setattr(app_module, "QApplication", lambda _argv: APP)
 
     def create_updater(config, version, parent, **kwargs):
-        if configured:
-            config = replace(config, pubkey=public_key())
+        # The shipped build has the release key; the unconfigured case clears it.
+        config = replace(config, pubkey=public_key() if configured else "")
         return InstrumentUpdater(config, version, parent, settings=prefs, opener=signed_release.opener, **kwargs)
 
     monkeypatch.setattr(app_module, "InstrumentUpdater", create_updater)

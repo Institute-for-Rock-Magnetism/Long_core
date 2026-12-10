@@ -2,15 +2,20 @@
 
 ## Set up the signing key
 
-Generate the repository's updater key once with the [Tauri signer](https://v2.tauri.app/reference/cli/).
+The release key was made on 2026-12-10 with the pure-Python signer (no cargo or
+minisign needed):
 
 ```sh
-cargo tauri signer generate -w ~/.tauri/longcore-updater.key
+python tools/release_signing.py keygen ~/.longcore/longcore-updater.key
 ```
 
-Keep the private key outside the repository. Paste the contents of
-`longcore-updater.key.pub` into `PUBLIC_KEY` in
-`long_core_gui/services/updates.py` before building the first release.
+It lives at `%USERPROFILE%\.longcore\longcore-updater.key` on the release
+machine, never in the repository. **Back it up somewhere safe**: installed copies
+accept only updates signed with it, so losing it means reinstalling every copy by
+hand. Its public key is `PUBLIC_KEY` in `long_core_gui/services/updates.py`.
+
+A Tauri key from `cargo tauri signer generate` also works; `package_release.py`
+uses cargo for that kind of key.
 
 ## Build and package
 
@@ -28,7 +33,7 @@ in the same `dist/` directory before packaging. Prepare a UTF-8 release notes
 file with 1–600 characters so the updater can display it.
 
 ```sh
-python tools/package_release.py --sign-with ~/.tauri/longcore-updater.key --notes-file release-notes.md
+python tools/package_release.py --sign-with ~/.longcore/longcore-updater.key --notes-file release-notes.md
 ```
 
 `TAURI_SIGNING_PRIVATE_KEY_PATH` can supply the key path instead of

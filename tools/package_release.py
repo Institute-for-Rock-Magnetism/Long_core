@@ -18,6 +18,9 @@ if __package__ in {None, ""}:
 from long_core_gui import __version__
 from long_core_gui.labupdate.release import build_feed
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_signing  # noqa: E402
+
 
 APP_NAME = "Long Core Control"
 REPO = "Institute-for-Rock-Magnetism/Long_core"
@@ -47,7 +50,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, default=ROOT / "dist", help="Folder containing the built apps")
     parser.add_argument("--out", type=Path, help="Asset folder (default: <dist>/release)")
-    parser.add_argument("--sign-with", type=Path, help="Tauri private key file (or TAURI_SIGNING_PRIVATE_KEY_PATH)")
+    parser.add_argument("--sign-with", type=Path, help="Private key: tools/release_signing.py or Tauri (or TAURI_SIGNING_PRIVATE_KEY_PATH)")
     parser.add_argument("--notes-file", type=Path, help="Release notes, required when signing")
     parser.add_argument("--pubkey-file", type=Path, help="Public key file (default: <private key>.pub)")
     args = parser.parse_args(argv)
@@ -89,10 +92,13 @@ def main(argv=None):
         assets = [*archives.values(), checksums]
         if key:
             for archive in archives.values():
-                subprocess.run(
-                    ["cargo", "tauri", "signer", "sign", "-f", str(key), str(archive)],
-                    check=True,
-                )
+                if release_signing.is_python_key(key):
+                    release_signing.sign_file(key, archive)  # tools/release_signing.py, no cargo needed
+                else:
+                    subprocess.run(
+                        ["cargo", "tauri", "signer", "sign", "-f", str(key), str(archive)],
+                        check=True,
+                    )
                 assets.append(archive.with_name(archive.name + ".sig"))
             feed = stage / "latest.json"
             build_feed(repo=REPO, version=__version__, notes_file=args.notes_file,
