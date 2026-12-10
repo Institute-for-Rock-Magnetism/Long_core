@@ -566,7 +566,7 @@ class MainWindow(QMainWindow):
     def _launch_hardware(self, actions, record, steps, run_steps, tray_scan) -> bool:
         from ..infrastructure.config import Subsystem
         from ..infrastructure.protocols import SquidRange
-        from ..infrastructure.serial_transport import RunAuthorization, TrackCommandDenied
+        from ..infrastructure.serial_transport import RunAuthorization
         from ..infrastructure.protocols import Axis as SquidAxis
         from ..services.track import TrackController
 
@@ -619,6 +619,7 @@ class MainWindow(QMainWindow):
             self.log_event("Run on the instrument cancelled at the confirmation")
             return False
         operator = dialog.operator_name()
+        authorization = None
         try:
             confirmation = plan.motion.confirm(
                 operator=operator, displayed_digest=dialog.displayed_digest, at_instrument=dialog.tick.isChecked(),
@@ -626,7 +627,9 @@ class MainWindow(QMainWindow):
             authorization = RunAuthorization(track_transport, confirmation)
             factory = partial(hw.HardwareRunExecutor, plan, authorization, controller, squid_transport, calibration)
             worker = HardwareRunWorker(factory, len(actions), on_close=close_ports)
-        except (TrackCommandDenied, ValueError, hw.HardwareRunError) as exc:
+        except Exception as exc:  # TrackCommandDenied, RunPlanError, or anything unexpected
+            if authorization is not None:
+                authorization.revoke()
             close_ports()
             QMessageBox.warning(self, "Cannot run on the instrument", str(exc))
             return False
@@ -1081,7 +1084,8 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         if self.engine.active:
-            answer = QMessageBox.question(self, "Run active", "Abort the active simulation and close?")
+            what = "simulation" if self.engine.can_pause else "run on the instrument (track abort, coils off)"
+            answer = QMessageBox.question(self, "Run active", f"Abort the active {what} and close?")
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore(); return
             self._close_pending = True
