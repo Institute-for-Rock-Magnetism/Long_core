@@ -59,6 +59,24 @@ try {
         $link.Save()
         Write-Step "Shortcut: $path"
     }
+    # Hardware shortcut: the same app with LONG_CORE_HARDWARE=1, the operator's
+    # explicit consent to open the serial ports. Motion still needs confirmation
+    # on the Motor page for every move.
+    $hardwareShortcuts = @(
+        (Join-Path ([Environment]::GetFolderPath("Programs")) "$name (hardware).lnk"),
+        (Join-Path ([Environment]::GetFolderPath("Desktop")) "$name (hardware).lnk")
+    )
+    foreach ($path in $hardwareShortcuts) {
+        $link = $shell.CreateShortcut($path)
+        $link.TargetPath = $env:ComSpec
+        $link.Arguments = "/c set LONG_CORE_HARDWARE=1&& start `"`" `"$exe`""
+        $link.WorkingDirectory = $Destination
+        $link.IconLocation = "$exe,0"
+        $link.WindowStyle = 7
+        $link.Description = "Long Core Control with the instrument ports enabled (LONG_CORE_HARDWARE=1)"
+        $link.Save()
+        Write-Step "Shortcut: $path"
+    }
     $version = (Get-Item -LiteralPath $exe).LastWriteTime.ToString("s")
     Write-Step "Installed $exe (built $version)"
 }
