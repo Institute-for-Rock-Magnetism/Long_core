@@ -43,14 +43,23 @@ python tools/package_release.py --sign-with ~/.longcore/longcore-updater.key --n
 To create unsigned archives and checksums, run without a key and use a
 separate output folder via `--out` for those files.
 
-## Upload the signed release assets
+## Publish the release
 
-In GitHub, create a stable release tagged `v<version>` and upload these files
-from `dist/release/`.
+Commit the version bump, tag it `v<version>` and push the tag. Then create the
+GitHub release and upload everything in `dist/release/`:
 
-- `LongCoreControl-<version>-windows-x64.zip` and its `.sig`
-- `LongCoreControl-<version>-macOS-arm64.app.tar.gz` and its `.sig`, if built
-- `latest.json` and `SHA256SUMS.txt`
+```sh
+python tools/publish_github_release.py v<version> --notes-file release-notes.md
+```
+
+It uses the GitHub login git already has (`git credential fill`), checks that
+`latest.json` names this version and that every signature verifies against
+`PUBLIC_KEY` before uploading, and never prints the token. Installed copies
+read `releases/latest/download/latest.json`, so the newest release is the one
+they are offered.
+
+To upload by hand instead, create a stable release tagged `v<version>` on
+GitHub and attach the zip, its `.sig`, `latest.json` and `SHA256SUMS.txt`.
 
 Source checkouts can check manually and link to the release page. Scheduled
 checks and installation are available in supported packaged builds.

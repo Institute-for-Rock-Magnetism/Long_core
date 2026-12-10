@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "long-core-control"
-version = "0.4.0"
+version = "0.4.1"
 description = "Simulation-first PySide6 migration of the 2G Long Core LabVIEW application"
 requires-python = ">=3.11"
 # PySide6-Essentials (not the PySide6 metapackage): the app uses only
