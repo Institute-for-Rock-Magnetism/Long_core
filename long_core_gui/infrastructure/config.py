@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ..domain.track_setup import apply_site_values
+from ..domain.measurement import MeasurementSettings
 from ..domain.tray_profiles import TrayProfile, sync_profiles
 from ..domain.twin import TrackGeometry
 
@@ -332,6 +333,9 @@ class ApplicationConfig:
     # tray types).
     trays: tuple[TrayProfile, ...] = ()
     active_tray: str = ""
+    # LabVIEW Measurement Parameters switches (# DAQs, Drift/Tray Corrected,
+    # strip leader/trailer); domain/measurement.py.
+    measurement: MeasurementSettings = field(default_factory=MeasurementSettings)
 
     def __post_init__(self) -> None:
         if self.version != APPLICATION_CONFIG_VERSION:
@@ -369,6 +373,8 @@ class ApplicationConfig:
             raise ConfigValidationError("motor_test must be MotorTestLimits")
         if not isinstance(self.irm_database, IrmDatabaseSettings):
             raise ConfigValidationError("irm_database must be IrmDatabaseSettings")
+        if not isinstance(self.measurement, MeasurementSettings):
+            raise ConfigValidationError("measurement must be MeasurementSettings")
         if any(not isinstance(tray, TrayProfile) for tray in self.trays):
             raise ConfigValidationError("trays must be TrayProfile values")
         try:
@@ -409,6 +415,8 @@ class ApplicationConfig:
             del values["motor_test"]
         if self.irm_database == IrmDatabaseSettings():
             del values["irm_database"]
+        if self.measurement == MeasurementSettings():
+            del values["measurement"]
         return values
 
     def _to_dict(self) -> dict[str, Any]:
@@ -437,6 +445,7 @@ class ApplicationConfig:
             },
             "trays": [tray.to_dict() for tray in self.trays],
             "active_tray": self.active_tray,
+            "measurement": self.measurement.to_dict(),
         }
 
     @classmethod
@@ -462,6 +471,11 @@ class ApplicationConfig:
                     values["track_geometry"] = apply_site_values(TrackGeometry.from_dict(values["track_geometry"]))
                 except ValueError as exc:
                     raise ConfigValidationError(f"invalid track_geometry: {exc}") from exc
+            if "measurement" in values:
+                try:
+                    values["measurement"] = MeasurementSettings.from_dict(values["measurement"])
+                except ValueError as exc:
+                    raise ConfigValidationError(f"invalid measurement settings: {exc}") from exc
             if "trays" in values:
                 try:
                     values["trays"] = tuple(TrayProfile.from_dict(tray) for tray in values["trays"])

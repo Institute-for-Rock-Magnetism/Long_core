@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..domain import HomingPolicy, QueuePlan, QueueStep
+from ..domain.measurement import TrayScan, TrayScanLibrary
 from ..infrastructure import atomic_write_json
 from ..infrastructure.probe import ProbeCapture
 
@@ -22,6 +23,23 @@ class WorkspaceRepository:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.state_path = self.directory / "workspace.json"
         self.results_path = self.directory / "measurements.csv"
+        # Empty-tray scans per tray (LabVIEW Tray data.vi NRM Tray #n), kept
+        # with the data, not the settings: they are measurements.
+        self.tray_scans_path = self.directory / "tray_scans.json"
+
+    def load_tray_scans(self) -> TrayScanLibrary:
+        if not self.tray_scans_path.exists():
+            return TrayScanLibrary()
+        data = json.loads(self.tray_scans_path.read_text(encoding="utf-8"))
+        return TrayScanLibrary.from_dict(data)
+
+    def save_tray_scan(self, scan: TrayScan) -> TrayScanLibrary:
+        """Store ``scan`` as the latest for its tray; the previous file is kept as a .bak."""
+        library = self.load_tray_scans().with_scan(scan)
+        if self.tray_scans_path.exists():
+            shutil.copy2(self.tray_scans_path, self.tray_scans_path.with_suffix(".json.bak"))
+        atomic_write_json(self.tray_scans_path, library.to_dict())
+        return library
 
     def load(self) -> tuple[list[QueueStep], HomingPolicy, list[dict[str, Any]]]:
         backup = self.state_path.with_suffix(".json.bak")

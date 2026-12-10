@@ -379,12 +379,26 @@ class MainWindow(QMainWindow):
         if not steps:
             return ()
         geometry = self.config.track_geometry
-        actions = ActionBuilder().build(QueuePlan(steps, self.homing), geometry)
+        settings = self.config.measurement
+        if settings.tray_corrected and self.tray_scan() is None:
+            raise DomainValidationError({"tray_corrected": (
+                f"Tray Corrected is on, but the {self.config.active_tray} has no empty-tray scan yet; "
+                "run a tray scan on the Home page first, or turn Tray Corrected off"
+            )})
+        actions = ActionBuilder().build(QueuePlan(steps, self.homing), geometry, settings)
         if not self._homes_first(actions):
             actions = self._homing_actions("pre-run home") + actions
         # Refuse targets beyond the limit switches before anything moves.
         check_run_travel(actions, geometry)
         return actions
+
+    def tray_scan(self):
+        """The latest empty-tray scan of the active tray, or None (LabVIEW NRM Tray #n)."""
+        try:
+            return self.repository.load_tray_scans().latest(self.config.active_tray)
+        except (OSError, ValueError) as exc:
+            self.log_event(f"Cannot read the tray scans: {exc}", logging.ERROR)
+            return None
 
     def hardware_run_blockers(self, steps: tuple[QueueStep, ...] | None = None) -> tuple[str, ...]:
         """Set Up values (LabVIEW names) still placeholders that a run on the instrument needs."""
