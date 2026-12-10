@@ -5,14 +5,19 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
 from math import isfinite
 import os
-from threading import RLock
+from threading import Event, RLock
 from time import monotonic
 from typing import Any, Iterable
 
 from .config import TRACK_PORT, SerialProfile, Subsystem
-from .protocols import ProtocolValidationError, SMC25_VERIFY_CODES, SampleHandlerCommands
+from .protocols import (
+    ProtocolValidationError, SMC25_VERIFY_CODES, SampleHandlerCommands, encode_smc25_position,
+)
 
 
 # reconstructions/sample_handler/SMC25_PROBE_2026-12-08.md
@@ -102,6 +107,248 @@ class MotionAuthorization:
         )
 
 
+# -- run-scoped authorization ("confirm once per run", operator decision 2026-12-10) --
+#
+# Before a hardware run the operator is shown every track target, the speed of
+# each move and the calibrated travel limits, and confirms once at the
+# instrument. That confirmation authorizes exactly those absolute moves (P<n>
+# then G), the profile setters for the shown speeds, and the shown home search,
+# only on the open TRACK session it was granted on, until the run ends, fails
+# or is stopped. Every frame is still checked against the authorized set.
+
+#: Command families a run may send besides P<target> and G: the profile setters
+#: (A/D/B/M) for the confirmed speeds and the home search (direction, H1).
+_RUN_PROFILE_PREFIXES = frozenset("ADBM")
+_RUN_HOME_ONLY = frozenset({"+", "-", "H1"})
+# Only RunMotionPlan.confirm holds this; a confirmation built any other way is refused.
+_CONFIRMATION_TOKEN = object()
+
+
+def _run_frame(command: str) -> bytes:
+    return command.encode("ascii") + b"\r"
+
+
+def _check_profile_commands(commands: tuple[str, ...], what: str) -> None:
+    if len(commands) != 4 or tuple(command[:1] for command in commands) != ("A", "D", "B", "M"):
+        raise ValueError(f"{what}: a profile is A, D, B and M setters, in that order")
+    for command in commands:
+        if not _supported_track_write(command):
+            raise ValueError(f"{what}: {command!r} is not a valid SMC25 profile setter")
+
+
+@dataclass(frozen=True, slots=True)
+class RunTarget:
+    """One absolute track target of a run, as the operator sees it."""
+
+    label: str
+    steps: int
+    position_cm: float
+    velocity_cm_s: float
+    profile: tuple[str, ...]  # A, D, B, M setters for this move's speed
+
+
+@dataclass(frozen=True, slots=True)
+class RunMotionPlan:
+    """Everything one run's confirmation authorizes on the track, and nothing more.
+
+    ``limit_steps`` and ``limit_cm`` are the calibrated travel between the limit
+    switches (TrackGeometry.travel_cm). Every target must lie inside them, or
+    the plan cannot be built. ``home_commands`` is empty when the run never
+    homes; otherwise it is the profile, direction and H1 of the home search.
+    """
+
+    run_id: str
+    targets: tuple[RunTarget, ...]
+    home_commands: tuple[str, ...]
+    limit_steps: tuple[int, int]
+    limit_cm: tuple[float, float]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run_id, str) or not self.run_id.strip():
+            raise ValueError("a run plan needs a run id")
+        low, high = self.limit_steps
+        if type(low) is not int or type(high) is not int or not low < high:
+            raise ValueError("track limits must be two increasing step counts")
+        encode_smc25_position(low)
+        encode_smc25_position(high)
+        targets = tuple(self.targets)
+        if not targets and not self.home_commands:
+            raise ValueError("a run plan with no motion needs no authorization")
+        for target in targets:
+            if not isinstance(target, RunTarget) or type(target.steps) is not int:
+                raise ValueError("run targets must be RunTarget values with integer steps")
+            if not low <= target.steps <= high:
+                raise ValueError(
+                    f"{target.label}: {target.steps} steps is outside the calibrated travel {low} to {high} steps"
+                )
+            if not isfinite(target.velocity_cm_s) or target.velocity_cm_s <= 0:
+                raise ValueError(f"{target.label}: the velocity must be positive")
+            _check_profile_commands(tuple(target.profile), target.label)
+        home = tuple(self.home_commands)
+        if home:
+            _check_profile_commands(home[:4], "home")
+            if len(home) != 6 or home[4] not in {"+", "-"} or home[5] != "H1":
+                raise ValueError("home is the home profile, one direction and H1")
+        object.__setattr__(self, "targets", targets)
+        object.__setattr__(self, "home_commands", home)
+
+    @property
+    def target_steps(self) -> frozenset[int]:
+        return frozenset(target.steps for target in self.targets)
+
+    @property
+    def profiles(self) -> frozenset[tuple[str, ...]]:
+        return frozenset(tuple(target.profile) for target in self.targets)
+
+    @property
+    def frames(self) -> frozenset[bytes]:
+        """Exact wire frames the plan permits on the TRACK session."""
+        commands = {SampleHandlerCommands.absolute_move(encode_smc25_position(t.steps)) for t in self.targets}
+        if self.targets:
+            commands.add(SampleHandlerCommands.go())
+        for profile in self.profiles:
+            commands.update(profile)
+        commands.update(self.home_commands)
+        return frozenset(_run_frame(command) for command in commands)
+
+    @property
+    def digest(self) -> str:
+        """Fingerprint of what the operator was shown; the confirmation must quote it."""
+        body = json.dumps({
+            "run_id": self.run_id,
+            "targets": [[t.label, t.steps, t.position_cm, t.velocity_cm_s, list(t.profile)] for t in self.targets],
+            "home": list(self.home_commands),
+            "limit_steps": list(self.limit_steps),
+            "limit_cm": list(self.limit_cm),
+        }, sort_keys=True)
+        return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+    def summary_lines(self) -> tuple[str, ...]:
+        """The list the operator confirms: limits, home, then every target with its speed."""
+        low_cm, high_cm = self.limit_cm
+        lines = [
+            f"Run {self.run_id}",
+            f"Calibrated travel: {low_cm:.2f} to {high_cm:.2f} cm "
+            f"({self.limit_steps[0]} to {self.limit_steps[1]} steps)",
+        ]
+        if self.home_commands:
+            lines.append(
+                f"Home search: direction {self.home_commands[4]}, H1, profile {' '.join(self.home_commands[:4])}"
+            )
+        for target in self.targets:
+            lines.append(
+                f"{target.label}: {target.position_cm:.2f} cm = {target.steps} steps at "
+                f"{target.velocity_cm_s:g} cm/s ({' '.join(target.profile)})"
+            )
+        return tuple(lines)
+
+    def confirm(self, *, operator: str, displayed_digest: str, at_instrument: bool) -> "OperatorRunConfirmation":
+        """Record the operator's single confirmation of this exact plan.
+
+        ``displayed_digest`` is the digest shown with the list in the dialog;
+        it ties the click to the plan that was on screen. ``at_instrument``
+        is the operator's tick that they are at the instrument, the track is
+        clear and STOP is within reach.
+        """
+        if at_instrument is not True:
+            raise TrackCommandDenied("a run is confirmed only by an operator at the instrument")
+        if not isinstance(operator, str) or not operator.strip():
+            raise TrackCommandDenied("the confirmation must name the operator")
+        if displayed_digest != self.digest:
+            raise TrackCommandDenied("the confirmed list differs from this run's motion plan")
+        return OperatorRunConfirmation(
+            self, operator.strip(), datetime.now(timezone.utc).isoformat(), Event(), _CONFIRMATION_TOKEN,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorRunConfirmation:
+    """One operator confirmation of one RunMotionPlan. Built only by RunMotionPlan.confirm."""
+
+    plan: RunMotionPlan
+    operator: str
+    confirmed_at: str
+    _claimed: Event = field(repr=False, compare=False)
+    _token: object = field(repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._token is not _CONFIRMATION_TOKEN:
+            raise TypeError("an operator run confirmation comes only from RunMotionPlan.confirm")
+
+
+class RunAuthorization:
+    """Run-scoped consent for the motion frames of one confirmed RunMotionPlan.
+
+    Bound to the open TRACK transport and its motion generation at grant time.
+    It has no short lifetime; it ends when ``revoke`` is called (run finished,
+    failed or stopped), when a STOP/ABORT frame is written (the transport
+    starts a new motion generation), or when the transport closes. Each
+    confirmation grants at most one authorization.
+    """
+
+    __slots__ = ("_transport", "_plan", "_operator", "_frames", "_generation", "_revoked")
+
+    def __init__(self, transport: SerialTransport, confirmation: OperatorRunConfirmation):
+        if not isinstance(confirmation, OperatorRunConfirmation) or confirmation._token is not _CONFIRMATION_TOKEN:
+            raise TrackCommandDenied("a run authorization requires the operator's run confirmation")
+        if not isinstance(transport, SerialTransport) or not transport.is_open or not transport._targets_track():
+            raise TrackCommandDenied("a run authorization requires an open TRACK transport")
+        if confirmation._claimed.is_set():
+            raise TrackCommandDenied("this confirmation already authorized a run; confirm again")
+        confirmation._claimed.set()
+        self._transport = transport
+        self._plan = confirmation.plan
+        self._operator = confirmation.operator
+        self._frames = confirmation.plan.frames
+        self._generation = transport._motion_generation
+        self._revoked = Event()
+
+    @property
+    def transport(self) -> SerialTransport:
+        return self._transport
+
+    @property
+    def plan(self) -> RunMotionPlan:
+        return self._plan
+
+    @property
+    def run_id(self) -> str:
+        return self._plan.run_id
+
+    @property
+    def operator(self) -> str:
+        return self._operator
+
+    @property
+    def frames(self) -> frozenset[bytes]:
+        return self._frames
+
+    @property
+    def active(self) -> bool:
+        return (
+            not self._revoked.is_set() and self._transport.is_open
+            and self._generation is self._transport._motion_generation
+        )
+
+    def revoke(self) -> None:
+        self._revoked.set()
+
+    def permits(self, transport: SerialTransport, frame: bytes) -> bool:
+        return transport is self._transport and self.active and frame in self._frames
+
+    def check_target(self, steps: int, profile: tuple[str, ...]) -> None:
+        """Refuse a move that the confirmation did not cover, before anything is sent."""
+        if not self.active:
+            raise TrackCommandDenied("the run authorization has ended")
+        low, high = self._plan.limit_steps
+        if type(steps) is not int or not low <= steps <= high:
+            raise TrackCommandDenied(f"target {steps} steps is outside the calibrated travel {low} to {high}")
+        if steps not in self._plan.target_steps:
+            raise TrackCommandDenied(f"target {steps} steps was not in the confirmed run")
+        if not any(t.steps == steps and t.profile == tuple(profile) for t in self._plan.targets):
+            raise TrackCommandDenied(f"target {steps} steps was not confirmed at profile {' '.join(profile)}")
+
+
 class SerialTransport(ABC):
     """Minimal synchronous transport boundary used by instrument drivers."""
 
@@ -132,7 +379,7 @@ class SerialTransport(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def write(self, command: str, *, authorization: MotionAuthorization | None = None) -> int:
+    def write(self, command: str, *, authorization: MotionAuthorization | RunAuthorization | None = None) -> int:
         raise NotImplementedError
 
     @abstractmethod
@@ -163,7 +410,7 @@ class SerialTransport(ABC):
 
     def _frame(
         self, command: str, *, subsystem: Subsystem | None = None,
-        authorization: MotionAuthorization | None = None,
+        authorization: MotionAuthorization | RunAuthorization | None = None,
     ) -> bytes:
         if not isinstance(command, str) or not command:
             raise ValueError("command must be non-empty text")
@@ -184,13 +431,15 @@ class SerialTransport(ABC):
                 return frame
             if not (
                 self.is_open and _supported_track_write(command)
-                and isinstance(authorization, MotionAuthorization)
+                and isinstance(authorization, (MotionAuthorization, RunAuthorization))
                 and authorization.permits(self, frame)
             ):
                 raise TrackCommandDenied(f"{command!r} is not authorized for this TRACK session")
         return frame
 
-    def check_motion_frames(self, commands: Iterable[str], authorization: MotionAuthorization) -> None:
+    def check_motion_frames(
+        self, commands: Iterable[str], authorization: MotionAuthorization | RunAuthorization,
+    ) -> None:
         if not self.is_open or not self._targets_track():
             raise TrackCommandDenied("motion requires an open TRACK transport")
         for command in commands:
@@ -214,7 +463,7 @@ class DisconnectedTransport(SerialTransport):
     def close(self) -> None:
         return None
 
-    def write(self, command: str, *, authorization: MotionAuthorization | None = None) -> int:
+    def write(self, command: str, *, authorization: MotionAuthorization | RunAuthorization | None = None) -> int:
         raise TransportDisconnectedError("serial transport is disconnected")
 
     def read_until(self) -> str:
@@ -259,7 +508,7 @@ class SimulatedSerialTransport(SerialTransport):
         if not self._open:
             raise TransportDisconnectedError("simulated transport is closed")
 
-    def write(self, command: str, *, authorization: MotionAuthorization | None = None) -> int:
+    def write(self, command: str, *, authorization: MotionAuthorization | RunAuthorization | None = None) -> int:
         with self._lock:
             self._require_open()
             frame = self._frame(command, authorization=authorization)
@@ -337,7 +586,7 @@ class PySerialTransport(SerialTransport):
             raise TransportDisconnectedError("serial transport is closed")
         return self._serial
 
-    def write(self, command: str, *, authorization: MotionAuthorization | None = None) -> int:
+    def write(self, command: str, *, authorization: MotionAuthorization | RunAuthorization | None = None) -> int:
         # A TRACK stop can write while a query is waiting for its RX terminator.
         # Serialize writes so a stop revokes pending motion before any later TX.
         lock = self._write_lock if self._targets_track() else self._lock
