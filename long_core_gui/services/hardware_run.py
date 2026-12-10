@@ -17,17 +17,27 @@ Safety model (operator decision 2026-12-10, "confirm once per run"):
    written, and the transport checks each frame again. The authorization is
    revoked when the run finishes, fails or is stopped.
 
-DG/ARM treatments are not covered by the run confirmation. Before each one
-the executor calls ``confirm_treatment(action)``; a falsy answer stops the
-run. Coil steps run through the ``TreatmentDriver`` (another module owns the
-coil frames and their own authorization); move steps (``kind == "move"``) are
-performed here under the run authorization, at the stage stations that were
-in the confirmed list.
+DG/ARM treatments (services/treatments.py) are planned in
+``prepare_hardware_run``: one ``TreatmentPlan`` per treatment, where a
+"Degauss + ARM" DG action and the ARM action after it form one plan
+(``treatment_actions_at``; the executor skips the ARM action). Every
+``MoveStep`` of a plan becomes a run target, so the stage moves are in the list
+the operator confirms once per run. A driver that refuses a plan (on hardware:
+any uncommissioned calibration item) refuses the run up front.
+
+The coil frames are not covered by the run confirmation. Before each
+treatment the executor calls ``confirm_treatment(plan)`` (the UI shows
+``plan.describe()`` and ``plan.digest``); it returns the confirming operator's
+name, and None or "" stops the run. That answer becomes a single-use
+``TreatmentAuthorization`` and ``driver.run`` sends the coil frames, calling
+back here for each tray move, which is made under the run authorization.
 
 ``abort()`` works from any thread at any time (Abort Subsystens.vi): it
 writes the SMC25 immediate abort ``.`` first (``Q`` if that write fails),
-then calls the treatment driver's ``safe_state()`` (degausser ramp-down, ARM
-off), then revokes the run authorization.
+then asks the treatment driver to stop (``request_abort``) and calls its
+``safe_state()`` (degausser ramp-down, ARM off), then revokes the run
+authorization. Manual steps the safe state reports (degausser not responding,
+ARM to 0 G by hand) are returned in ``RunResult.safe_state_errors``.
 
 LabVIEW evidence: docs/LABVIEW_ACTION_SEQUENCE.md on feature/labview-action-sequence
 (commit 3f761c2) for the sequence; SQUID_REVERSE_ENGINEERING.md for SQUID DAQ.vi
@@ -60,6 +70,10 @@ from ..infrastructure.serial_transport import (
 )
 from ..infrastructure.squid import AxisVector, acquisition_plan, calculate_measurement, parse_analog_reply, parse_counter_reply
 from .track import TrackController, TrackProfile, TrackStopped
+from .treatments import (
+    MoveStep, SafeStateReport, TreatmentAuthorization, TreatmentDriver as _PlanRunDriver,
+    TreatmentError, TreatmentPlan, WaitTimeout, treatment_actions_at,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -142,44 +156,20 @@ class RunMotionSettings:
 # -- treatment hook -------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class TreatmentMove:
-    """A move inside a treatment plan: the executor moves the tray, under the run authorization.
-
-    LabVIEW AF passes move the tray between DEGAUSS_STAGE_1 and _2 at the
-    Degauss Velocity with the field up (docs/LABVIEW_ACTION_SEQUENCE.md, Degauss).
-    """
-
-    station: StationKind
-    velocity_cm_s: float
-    field_up: bool = False
-    kind: str = "move"
-
-
 @runtime_checkable
-class TreatmentDriver(Protocol):
-    """What the executor needs from the AF/ARM treatment module.
+class TreatmentDriver(_PlanRunDriver, Protocol):
+    """What the executor needs from the AF/ARM driver (``SerialTreatmentDriver``).
 
-    * ``plan(action)``: the ordered steps of one DG or ARM action. A step whose
-      ``kind`` is ``"move"`` must carry ``station`` (StationKind) and
-      ``velocity_cm_s``; the executor performs it. Every other step is a coil
-      step, passed to ``run_coil_step``. ``plan`` must be deterministic and
-      free of I/O: it is called once when the run is prepared, and the moves
-      it returns are what the operator confirms.
-    * ``run_coil_step(step, authorization)``: send one coil step.
-      ``authorization`` is the truthy value ``confirm_treatment(action)``
-      returned for this treatment.
-    * ``safe_state()``: ramp the degausser down and switch ARM off (Abort
-      Subsystens.vi). Called on abort and on any failure, possibly from
-      another thread while ``run_coil_step`` is running; it must not raise
-      for an idle driver.
+    ``plan(action, companion=None)`` is pure and called once per treatment in
+    ``prepare_hardware_run``; ``run(plan, authorization, move_tray=...,
+    should_abort=..., on_wait_timeout=...)`` sends the coil frames;
+    ``safe_state()`` never raises; ``transports`` are the DG/ARM ports the
+    authorization binds. ``request_abort()`` and ``field_up_since`` are used
+    when present.
     """
 
-    def plan(self, action: Action) -> Sequence[Any]: ...
-
-    def run_coil_step(self, step: Any, authorization: Any) -> None: ...
-
-    def safe_state(self) -> None: ...
+    @property
+    def transports(self) -> Mapping[Any, SerialTransport]: ...
 
 
 @dataclass(frozen=True)
@@ -207,6 +197,21 @@ class MoveSpec:
 
 
 @dataclass(frozen=True)
+class PlannedTreatment:
+    """One DG/ARM treatment of the run: its plan and the run target of each tray move."""
+
+    plan: TreatmentPlan
+    #: Run action indices the plan covers (two for "Degauss + ARM").
+    action_indices: tuple[int, ...]
+    #: Each MoveStep of the plan resolved to its confirmed run target. Equal
+    #: MoveSteps (same station and speed) resolve to the same target.
+    moves: Mapping[MoveStep, MoveSpec]
+
+    def move_specs(self) -> tuple[MoveSpec, ...]:
+        return tuple(self.moves[step] for step in self.plan.moves)
+
+
+@dataclass(frozen=True)
 class HardwareRunPlan:
     run_id: str
     actions: tuple[Action, ...]
@@ -214,8 +219,10 @@ class HardwareRunPlan:
     motion: RunMotionPlan
     #: Moves per action index (MOVE, background and point DAQs).
     moves: Mapping[int, tuple[MoveSpec, ...]]
-    #: Treatment steps per DG/ARM action index, with move steps resolved to MoveSpec.
-    treatments: Mapping[int, tuple[Any, ...]]
+    #: One planned treatment per leading DG/ARM action index.
+    treatments: Mapping[int, PlannedTreatment]
+    #: Companion ARM action index -> the DG action index whose plan runs it.
+    covered: Mapping[int, int] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -320,10 +327,6 @@ def _points(action: Action, geometry: TrackGeometry) -> list[dict[str, Any]]:
     return checked
 
 
-def _is_move_step(step: Any) -> bool:
-    return getattr(step, "kind", None) == "move"
-
-
 def prepare_hardware_run(
     actions: Sequence[Action], geometry: TrackGeometry, controller: TrackController, *, run_id: str,
     settings: RunMotionSettings | None = None, treatment_driver: TreatmentDriver | None = None,
@@ -334,7 +337,8 @@ def prepare_hardware_run(
         raise RunPlanError("actions must be Action values")
     builder = _PlanBuilder(geometry, controller, settings or RunMotionSettings())
     moves: dict[int, tuple[MoveSpec, ...]] = {}
-    treatments: dict[int, tuple[Any, ...]] = {}
+    treatments: dict[int, PlannedTreatment] = {}
+    covered: dict[int, int] = {}
     for index, action in enumerate(actions):
         opcode = action.opcode
         what = f"action {index + 1} ({action.purpose or opcode.value})"
@@ -377,18 +381,15 @@ def prepare_hardware_run(
                     ))
                 moves[index] = tuple(specs)
         elif opcode in (ActionOpcode.DG, ActionOpcode.ARM):
-            if treatment_driver is None:
-                raise RunPlanError(f"{what}: AF/ARM treatments need the treatment driver, which is not connected")
-            steps = []
-            for step in tuple(treatment_driver.plan(action)):
-                if _is_move_step(step):
-                    station = getattr(step, "station", None)
-                    if not isinstance(station, StationKind):
-                        raise RunPlanError(f"{what}: a treatment move needs a StationKind station")
-                    steps.append(builder.station(station, getattr(step, "velocity_cm_s", None), f"{station.value} ({opcode.value})"))
-                else:
-                    steps.append(step)
-            treatments[index] = tuple(steps)
+            if index in covered:
+                pass  # the ARM half of "Degauss + ARM": planned with its DG action
+            else:
+                if treatment_driver is None:
+                    raise RunPlanError(f"{what}: AF/ARM treatments need the treatment driver, which is not connected")
+                planned = _plan_treatment(actions, index, treatment_driver, builder, what)
+                treatments[index] = planned
+                for companion in planned.action_indices[1:]:
+                    covered[companion] = index
         elif opcode in (ActionOpcode.PAUSE, ActionOpcode.SAVE, ActionOpcode.DONE):
             pass
         else:
@@ -406,10 +407,40 @@ def prepare_hardware_run(
         raise RunPlanError(str(exc)) from exc
     return HardwareRunPlan(
         run_id, actions, geometry, motion, MappingProxyType(moves), MappingProxyType(treatments),
+        MappingProxyType(covered),
     )
 
 
+def _plan_treatment(
+    actions: tuple[Action, ...], index: int, driver: TreatmentDriver, builder: _PlanBuilder, what: str,
+) -> PlannedTreatment:
+    """Plan one DG/ARM treatment and turn its tray moves into confirmed run targets."""
+    group = treatment_actions_at(actions, index)
+    try:
+        plan = driver.plan(*group)
+    except TreatmentError as exc:  # TreatmentPlanRefused: e.g. uncommissioned values on hardware
+        raise RunPlanError(f"{what}: {exc}") from exc
+    if not isinstance(plan, TreatmentPlan):
+        raise RunPlanError(f"{what}: the treatment driver did not return a TreatmentPlan")
+    specs: dict[MoveStep, MoveSpec] = {}
+    for step in plan.moves:
+        if not isinstance(step.station, StationKind):
+            raise RunPlanError(f"{what}: a treatment move needs a StationKind station")
+        if step in specs:
+            continue
+        velocity = getattr(builder.geometry, step.velocity_field, None)
+        specs[step] = builder.station(step.station, velocity, f"{step.station.value} ({actions[index].opcode.value})")
+    return PlannedTreatment(plan, tuple(range(index, index + len(group))), MappingProxyType(specs))
+
+
 # -- executor -------------------------------------------------------------------
+
+
+def _safe_state_problems(report: SafeStateReport | Any) -> list[str]:
+    """What a non-OK treatment SafeStateReport asks of the operator."""
+    problems = [f"treatment safe state: {error}" for error in getattr(report, "errors", ()) or ()]
+    problems += [f"manual step: {step}" for step in getattr(report, "manual_actions", ()) or ()]
+    return problems
 
 
 def _mean_std(values: Sequence[float]) -> tuple[float, float]:
@@ -432,8 +463,12 @@ class HardwareRunExecutor:
     * ``on_state(state, detail)``: ``running``, ``paused``, ``finished``, ``aborted``, ``failed``.
     * ``on_save(action, records)``: SAVE checkpoint; an exception here fails the run.
     * ``on_pause(action) -> PauseResume | None``: blocks until the operator resumes; None stops the run.
-    * ``confirm_treatment(action)``: the operator's confirmation of one DG/ARM treatment;
-      a falsy value stops the run, a truthy one is handed to the driver's coil steps.
+    * ``confirm_treatment(plan) -> str | None``: shows one ``TreatmentPlan``
+      (``plan.describe()``, ``plan.digest``) and returns the confirming operator's
+      name; None or "" declines, which stops the run before any coil frame.
+    * ``on_wait_timeout(timeout) -> bool``: a degausser TRACKING?/ZERO? wait timed
+      out (``WaitTimeout.message`` is LabVIEW's "check the TRACK/ZERO light" text);
+      True continues, False (the default, also on an exception) fails the treatment.
 
     ``clock`` (monotonic seconds), ``sleep`` and ``now`` (UTC datetime) are injectable for tests;
     the default sleep returns early when the run is aborted.
@@ -443,7 +478,8 @@ class HardwareRunExecutor:
         self, plan: HardwareRunPlan, authorization: RunAuthorization, controller: TrackController,
         squid_transport: SerialTransport, calibration: SquidRunCalibration, *,
         treatment_driver: TreatmentDriver | None = None,
-        confirm_treatment: Callable[[Action], Any] | None = None,
+        confirm_treatment: Callable[[TreatmentPlan], str | None] | None = None,
+        on_wait_timeout: Callable[[WaitTimeout], bool] | None = None,
         on_pause: Callable[[Action], PauseResume | None] | None = None,
         on_save: Callable[[Action, tuple[dict[str, Any], ...]], None] | None = None,
         on_reading: Callable[[dict[str, Any]], None] | None = None,
@@ -460,6 +496,7 @@ class HardwareRunExecutor:
         self.calibration = calibration
         self.treatment_driver = treatment_driver
         self.confirm_treatment = confirm_treatment
+        self.on_wait_timeout = on_wait_timeout
         self.on_pause = on_pause
         self.on_save = on_save
         self._on_reading = on_reading
@@ -472,6 +509,9 @@ class HardwareRunExecutor:
         self._abort_reason = ""
         self._safe_lock = Lock()
         self._safe_done = False
+        #: Set once the track stop ("." or "Q") was attempted by the safe state.
+        self._track_halted = Event()
+        self._safe_errors_lock = Lock()
         self._started = False
         self._run_start = 0.0
         self._meter: AxisVector | None = None
@@ -508,12 +548,17 @@ class HardwareRunExecutor:
         if opcodes & {ActionOpcode.DG, ActionOpcode.ARM}:
             if self.treatment_driver is None or self.confirm_treatment is None:
                 raise RunPlanError("AF/ARM treatments need the treatment driver and a per-treatment confirmation")
+            hardware = getattr(self.treatment_driver, "hardware", None)
+            if hardware is not None and any(t.plan.hardware != hardware for t in plan.treatments.values()):
+                raise RunPlanError("the treatment plans were made for a different mode (simulation vs hardware)")
         if ActionOpcode.PAUSE in opcodes and self.on_pause is None:
             raise RunPlanError("a PAUSE action needs the operator's resume dialog")
         first_move = next((
             step for index in range(len(plan.actions))
-            for step in (*plan.moves.get(index, ()), *plan.treatments.get(index, ()))
-            if isinstance(step, MoveSpec)
+            for step in (
+                *plan.moves.get(index, ()),
+                *(plan.treatments[index].move_specs() if index in plan.treatments else ()),
+            )
         ), None)
         if first_move is not None and not first_move.home and not self.controller.homed:
             raise RunPlanError("the run starts with a move but the track was not homed in this session")
@@ -542,6 +587,10 @@ class HardwareRunExecutor:
         try:
             for index, action in enumerate(self.plan.actions):
                 self._check_abort()
+                if index in self.plan.covered:
+                    lead = self.plan.covered[index]
+                    self._action(index, action, "skipped", f"run in the treatment of action {lead + 1}")
+                    continue
                 self._action(index, action, "start")
                 self._execute(index, action)
                 self._action(index, action, "done")
@@ -578,14 +627,31 @@ class HardwareRunExecutor:
                 self.controller.stop()  # "Q" ramped stop as the fallback
             except Exception as stop_exc:
                 errors.append(f"track stop (Q) failed: {stop_exc}")
-        if self.treatment_driver is not None:
+        finally:
+            self._track_halted.set()
+        driver = self.treatment_driver
+        if driver is not None:
+            request_abort = getattr(driver, "request_abort", None)
+            if callable(request_abort):
+                try:
+                    request_abort()  # a running driver.run() stops at its next check
+                except Exception as exc:
+                    errors.append(f"treatment abort request failed: {exc}")
             try:
-                self.treatment_driver.safe_state()
+                report = driver.safe_state()  # Abort Subsystens.vi: DERD, DSS, ARM 0 G
             except Exception as exc:
                 errors.append(f"treatment safe state failed: {exc}")
+            else:
+                errors.extend(_safe_state_problems(report))
         self.authorization.revoke()
-        self.safe_state_errors = tuple(errors)
-        for error in errors:
+        self._add_safe_state_errors(errors)
+
+    def _add_safe_state_errors(self, errors: Sequence[str]) -> None:
+        """Keep every distinct safe-state problem for the operator (abort and driver reports)."""
+        with self._safe_errors_lock:
+            new = [error for error in dict.fromkeys(errors) if error not in self.safe_state_errors]
+            self.safe_state_errors = (*self.safe_state_errors, *new)
+        for error in new:
             _LOG.error("Hardware run safe state: %s", error)
 
     def _check_abort(self) -> None:
@@ -643,19 +709,56 @@ class HardwareRunExecutor:
 
     def _treatment(self, index: int, action: Action) -> None:
         driver = self.treatment_driver
-        if driver is None or self.confirm_treatment is None:
+        planned = self.plan.treatments.get(index)
+        if driver is None or self.confirm_treatment is None or planned is None:
             raise RunPlanError("AF/ARM treatments need the treatment driver and a per-treatment confirmation")
-        consent = self.confirm_treatment(action)
-        if not consent:
+        plan = planned.plan
+        operator = self.confirm_treatment(plan)
+        if not operator:
             raise RunAborted(f"{action.purpose or action.opcode.value}: the operator declined the treatment")
         self._check_abort()
-        for step in self.plan.treatments.get(index, ()):
-            self._check_abort()
-            if isinstance(step, MoveSpec):
-                self._move(step)
-            else:
-                driver.run_coil_step(step, consent)
+        # Single use, bound to this plan's frames and the DG/ARM sessions open now.
+        authorization = TreatmentAuthorization.from_operator_confirmation(
+            plan, driver.transports, confirmed_digest=plan.digest, operator=operator,
+        )
+
+        def move_tray(step: MoveStep) -> None:
+            # Field-up moves: the driver allows step.field_up_limit_s from
+            # driver.field_up_since (error 6411) but only checks it after the
+            # move returns. TrackController.move_absolute_in_run has no deadline
+            # or abort hook (its own deadline is 3x the estimated travel + 5 s).
+            # TODO: stop a field-up move at field_up_since + field_up_limit_s
+            # (e.g. a watchdog calling abort()) once that is agreed for the instrument.
+            try:
+                self._move(planned.moves[step])
+            except BaseException:
+                if self._abort.is_set():
+                    # A STOP from another thread: let its "." reach the SMC25
+                    # before the driver ramps the field down.
+                    self._track_halted.wait(5.0)
+                raise
+
+        try:
+            driver.run(
+                plan, authorization, move_tray=move_tray, should_abort=self._abort.is_set,
+                on_wait_timeout=self._wait_timeout,
+            )
+        except TreatmentError as exc:
+            if exc.safe_state is not None:
+                self._add_safe_state_errors(_safe_state_problems(exc.safe_state))
+            if self._abort.is_set():
+                raise RunAborted(self._abort_reason or str(exc)) from exc
+            raise
         self._check_abort()
+
+    def _wait_timeout(self, timeout: WaitTimeout) -> bool:
+        if self.on_wait_timeout is None:
+            return False
+        try:
+            return bool(self.on_wait_timeout(timeout))
+        except Exception:
+            _LOG.exception("Treatment wait-timeout callback failed")
+            return False
 
     def _pause(self, index: int, action: Action) -> None:
         self._state("paused", action.purpose or "operator pause")
