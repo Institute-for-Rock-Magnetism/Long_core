@@ -114,7 +114,7 @@ class DatabasePage(QWidget):
 
     RESULT_COLUMNS = (
         "Status", "Specimen", "Owner", "Date", "Time", "Type", "Treatment",
-        "Moment (Am²)", "Dec (°)", "Inc (°)", "J", "N", "Position (mm)",
+        "Moment (Am²)", "Dec (°)", "Inc (°)", "J", "N", "Position (cm)",
     )
     RESULT_TOOLTIPS = {
         6: "Treatment: peak AF in mT or furnace temperature in °C",

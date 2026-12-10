@@ -267,3 +267,24 @@ class ChainWindowTests(unittest.TestCase):
         with self.assertRaises(DomainValidationError) as raised:
             window.build_run_actions()
         self.assertIn("no empty-tray scan", str(raised.exception))
+
+
+class HomeMeasurementPanelTests(ChainWindowTests):
+    def test_settings_are_saved_and_the_scan_button_stores_a_scan(self):
+        from unittest import mock
+        from PySide6.QtWidgets import QMessageBox
+        window = self.make_window()
+        home = window.pages["Overview"]
+        home.daqs.setValue(5)
+        home.drift_corrected.setChecked(True)
+        self.assertEqual(window.config.measurement, MeasurementSettings(daqs_to_average=5, drift_corrected=True))
+        self.assertIn("No empty-tray scan", home.tray_scan_note.text())
+        with mock.patch("long_core_gui.ui.home_page.QMessageBox.question",
+                        return_value=QMessageBox.StandardButton.Yes):
+            self.assertTrue(home.scan_empty_tray())
+        self.assertFalse(home.tray_scan_button.isEnabled())
+        pump_until(lambda: not window.engine.active, timeout=30)
+        window.refresh_all()
+        self.assertIn("simulated", home.tray_scan_note.text())
+        self.assertTrue(home.tray_scan_button.isEnabled())
+        self.assertEqual(window.tray_scan().daqs_to_average, 5)

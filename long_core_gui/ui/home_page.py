@@ -18,11 +18,12 @@ from typing import TYPE_CHECKING, Callable
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QMessageBox, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTableWidget, QVBoxLayout,
     QWidget,
 )
 
+from ..domain.measurement import MeasurementSettings
 from ..domain.twin import MAX_TRAY_HOLDERS, TrackGeometry, track_readout
 from .database_login import ask_credentials
 from .tray import (
@@ -192,6 +193,7 @@ class HomePage(QWidget):
         grid.setVerticalSpacing(10)
         grid.addWidget(self._build_instrument_panel(), 0, 0)
         grid.addWidget(self._build_cups_panel(), 0, 1)
+        grid.addWidget(self._build_measurement_panel(), 1, 0, 1, 2)
         grid.setColumnStretch(0, 13)
         grid.setColumnStretch(1, 7)
         grid.setRowStretch(0, 1)
@@ -210,7 +212,7 @@ class HomePage(QWidget):
         self.results_row.action.clicked.connect(lambda: window.show_page("Plots"))
         self._step_rows = (self.database_row, self.queue_row, self.run_row, self.results_row)
         self._arrange_steps(4)
-        grid.addLayout(self._steps_grid, 1, 0, 1, 2)
+        grid.addLayout(self._steps_grid, 2, 0, 1, 2)
 
         scroll = QScrollArea()
         scroll.setObjectName("homeScroll")
@@ -307,6 +309,102 @@ class HomePage(QWidget):
         self.target_note.setWordWrap(True)
         panel.body.addWidget(self.target_note)
         return panel
+
+    def _build_measurement_panel(self) -> WorkPanel:
+        """LabVIEW Measurement Parameters switches and the empty-tray scan (Tray Information.vi)."""
+        panel = WorkPanel("Measurement and tray scan")
+        self.tray_scan_chip = panel.add_header_widget(chip(""))
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        self.daqs = QSpinBox()
+        self.daqs.setRange(1, 100)
+        self.daqs.setToolTip("# DAQs to Average: SQUID readings averaged at each position (LabVIEW default 1).")
+        self.drift_corrected = QCheckBox("Drift corrected")
+        self.drift_corrected.setToolTip(
+            "Subtract the SQUID drift, interpolated in time between Background #1 and #2 of each measurement.")
+        self.tray_corrected = QCheckBox("Tray corrected")
+        self.tray_corrected.setToolTip(
+            "Subtract the active tray's empty-tray scan at each position. Needs a scan of this tray.")
+        self.strip_ends = QCheckBox("Strip leader and trailer")
+        self.strip_ends.setToolTip(
+            "Leave the empty track before and after a core out of the .DAT file and the database export.")
+        row.addWidget(_field("# DAQs to average", self.daqs))
+        for box in (self.drift_corrected, self.tray_corrected, self.strip_ends):
+            row.addWidget(box, 0, Qt.AlignmentFlag.AlignBottom)
+        row.addStretch(1)
+        self.tray_scan_button = button(
+            "Scan empty tray", "secondary",
+            tooltip="Clean the tray, put it on the track empty, then scan it. The scan corrects later runs on "
+                    "this tray when Tray corrected is on.",
+        )
+        self.tray_scan_button.clicked.connect(self.scan_empty_tray)
+        row.addWidget(self.tray_scan_button, 0, Qt.AlignmentFlag.AlignBottom)
+        panel.body.addLayout(row)
+        self.tray_scan_note = QLabel("")
+        self.tray_scan_note.setObjectName("statusLine")
+        self.tray_scan_note.setWordWrap(True)
+        panel.body.addWidget(self.tray_scan_note)
+        self.daqs.valueChanged.connect(self._on_measurement_changed)
+        for box in (self.drift_corrected, self.tray_corrected, self.strip_ends):
+            box.toggled.connect(self._on_measurement_changed)
+        self._load_measurement()
+        return panel
+
+    def _load_measurement(self) -> None:
+        settings = self.window.config.measurement
+        self._loading_measurement = True
+        try:
+            self.daqs.setValue(settings.daqs_to_average)
+            self.drift_corrected.setChecked(settings.drift_corrected)
+            self.tray_corrected.setChecked(settings.tray_corrected)
+            self.strip_ends.setChecked(settings.strip_leader_trailer)
+        finally:
+            self._loading_measurement = False
+
+    def measurement_settings(self) -> MeasurementSettings:
+        return MeasurementSettings(
+            daqs_to_average=self.daqs.value(), drift_corrected=self.drift_corrected.isChecked(),
+            tray_corrected=self.tray_corrected.isChecked(), strip_leader_trailer=self.strip_ends.isChecked(),
+        )
+
+    def _on_measurement_changed(self, *_args) -> None:
+        if getattr(self, "_loading_measurement", False):
+            return
+        self.window.set_measurement_settings(self.measurement_settings())
+        self._refresh_tray_scan()
+
+    def scan_empty_tray(self) -> bool:
+        tray = self.window.config.active_tray
+        answer = QMessageBox.question(
+            self, "Scan the empty tray",
+            f"Scan the {tray} with nothing on it?\n\nLabVIEW: \"Clean tray and then click GO\". AF-clean the "
+            "tray first, put it on the track empty, then continue. The scan replaces this tray's previous scan.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        return self.window.start_tray_scan()
+
+    def _refresh_tray_scan(self) -> None:
+        busy = self.window.engine.active or self.window.motion.active
+        for widget in (self.daqs, self.drift_corrected, self.tray_corrected, self.strip_ends, self.tray_scan_button):
+            widget.setEnabled(not busy)
+        tray = self.window.config.active_tray
+        scan = self.window.tray_scan()
+        if scan is None:
+            text = f"No empty-tray scan of the {tray} yet."
+            chip_text, tone = "No tray scan", "warning" if self.tray_corrected.isChecked() else "neutral"
+        else:
+            when = scan.taken_at[:16].replace("T", " ")
+            where = "simulated" if scan.source == "simulated" else "on the instrument"
+            text = (f"Tray scan of the {tray}: {when} UTC, {where}, {_plural(len(scan.points), 'position')}"
+                    f"{', drift corrected' if scan.drift_corrected else ''}.")
+            if scan.source == "simulated" and self.window.config.hardware_enabled:
+                text += " A simulated scan never corrects readings from the instrument."
+            chip_text, tone = "Tray scanned", "accent"
+        if self.tray_corrected.isChecked() and scan is None:
+            text += " Tray corrected runs are refused until the tray is scanned."
+        _set_text(self.tray_scan_note, text)
+        set_chip(self.tray_scan_chip, chip_text, tone)
 
     def _build_cups_panel(self) -> WorkPanel:
         panel = WorkPanel("Tray holders (cups)")
@@ -809,6 +907,8 @@ class HomePage(QWidget):
         self._refresh_instrument()
         self._refresh_database()
         self._load_tray_choice()
+        self._load_measurement()
+        self._refresh_tray_scan()
 
         if steps:
             queue_status = f"{_plural(len(steps), 'row')}; {on_tray} on the tray for the next run."

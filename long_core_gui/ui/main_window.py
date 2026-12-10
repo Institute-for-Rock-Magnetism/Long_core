@@ -394,13 +394,29 @@ class MainWindow(QMainWindow):
         check_run_travel(actions, geometry)
         return actions
 
+    def set_measurement_settings(self, settings) -> None:
+        """Save the LabVIEW Measurement Parameters switches (Home page)."""
+        if settings == self.config.measurement:
+            return
+        self.config = replace(self.config, measurement=settings)
+        self._persist()
+        self.log_event(
+            f"Measurement: {settings.daqs_to_average} DAQ(s) per position, drift corrected "
+            f"{'on' if settings.drift_corrected else 'off'}, tray corrected {'on' if settings.tray_corrected else 'off'}, "
+            f"strip leader/trailer {'on' if settings.strip_leader_trailer else 'off'}"
+        )
+
     def tray_scan(self):
         """The latest empty-tray scan of the active tray, or None (LabVIEW NRM Tray #n)."""
-        try:
-            return self.repository.load_tray_scans().latest(self.config.active_tray)
-        except (OSError, ValueError) as exc:
-            self.log_event(f"Cannot read the tray scans: {exc}", logging.ERROR)
-            return None
+        library = getattr(self, "_tray_scans", None)
+        if library is None:
+            try:
+                library = self.repository.load_tray_scans()
+            except (OSError, ValueError) as exc:
+                self.log_event(f"Cannot read the tray scans: {exc}", logging.ERROR)
+                return None
+            self._tray_scans = library
+        return library.latest(self.config.active_tray)
 
     def hardware_run_blockers(self, steps: tuple[QueueStep, ...] | None = None) -> tuple[str, ...]:
         """Set Up values (LabVIEW names) still placeholders that a run on the instrument needs."""
@@ -754,7 +770,7 @@ class MainWindow(QMainWindow):
                 records, tray_name, source="simulated", sample_interval_cm=geometry.sample_interval_cm,
                 leader_cm=geometry.leader_length_cm, trailer_cm=geometry.trailer_length_cm,
             )
-            self.repository.save_tray_scan(scan)
+            self._tray_scans = self.repository.save_tray_scan(scan)
         except (DomainValidationError, OSError, ValueError) as exc:
             self.log_event(f"Tray scan not stored: {exc}", logging.ERROR)
             QMessageBox.warning(self, "Tray scan not stored", str(exc))
