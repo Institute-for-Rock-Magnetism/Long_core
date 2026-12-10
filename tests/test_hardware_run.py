@@ -8,7 +8,7 @@ import pytest
 
 from long_core_gui.domain.actions import Action
 from long_core_gui.domain.measurement import READING_KEYS
-from long_core_gui.domain.models import ActionOpcode, Axis, DAQType, MoveTarget
+from long_core_gui.domain.models import ActionOpcode, Axis, DAQType, MoveTarget, TreatmentType
 from long_core_gui.domain.track_setup import HARDWARE_FIELDS
 from long_core_gui.domain.twin import Station, StationKind, TrackGeometry, cm_to_steps
 from long_core_gui.infrastructure.config import InstrumentConfig, Subsystem
@@ -20,9 +20,11 @@ from long_core_gui.infrastructure.serial_transport import (
 from long_core_gui.infrastructure.simulated_smc25 import SimulatedSmc25
 from long_core_gui.services.hardware_run import (
     FEEDBACK_PULSE, METER_SETTLE_S, HardwareRunExecutor, PauseResume, RunPlanError, SquidRunCalibration,
-    TreatmentMove, prepare_hardware_run,
+    TreatmentDriver, prepare_hardware_run,
 )
 from long_core_gui.services.track import TrackController, TrackProfile
+from long_core_gui.services.treatments import SerialTreatmentDriver, TreatmentCalibration, TreatmentPlan
+from treatment_fakes import COMMISSIONED, FakeArm, FakeClock, FakeDegausser
 
 STATIONS = {
     StationKind.LOAD_UNLOAD: 5.0, StationKind.BACKGROUND_1: 20.0, StationKind.DEGAUSS_STAGE_1: 40.0,
@@ -82,23 +84,39 @@ class FakeSquid(SimulatedSerialTransport):
         return sent
 
 
-class FakeDriver:
-    def __init__(self, log):
+class LoggingDegausser(FakeDegausser):
+    def __init__(self, log, **kwargs):
+        super().__init__(**kwargs)
         self.log = log
 
-    def plan(self, action):
-        return (
-            TreatmentMove(StationKind.DEGAUSS_STAGE_1, GEOMETRY.degauss_velocity_cm_s),
-            "set axis", "ramp up",
-            TreatmentMove(StationKind.DEGAUSS_STAGE_2, GEOMETRY.degauss_velocity_cm_s, field_up=True),
-            "ramp down",
-        )
+    def write(self, command, *, authorization=None):
+        sent = super().write(command, authorization=authorization)
+        self.log.append(("dg", command))
+        return sent
 
-    def run_coil_step(self, step, authorization):
-        self.log.append(("coil", step, authorization))
 
-    def safe_state(self):
-        self.log.append(("safe_state",))
+class LoggingArm(FakeArm):
+    def __init__(self, log, **kwargs):
+        super().__init__(**kwargs)
+        self.log = log
+
+    def write(self, command, *, authorization=None):
+        sent = super().write(command, authorization=authorization)
+        self.log.append(("arm", command))
+        return sent
+
+
+def treatment_driver(log, calibration=COMMISSIONED, *, hardware=True, **degausser):
+    """The real SerialTreatmentDriver on fake DG/ARM controllers (simulated transports only).
+
+    ``hardware=True`` exercises the commissioning gate with simulated ports; no COM port is opened.
+    """
+    dg, arm_port = LoggingDegausser(log, **degausser), LoggingArm(log)
+    dg.open()
+    arm_port.open()
+    clock = FakeClock()
+    return SerialTreatmentDriver({Subsystem.DG: dg, Subsystem.ARM: arm_port}, calibration, hardware=hardware,
+                                 clock=clock, sleep=clock.sleep)
 
 
 def move(target):
@@ -126,9 +144,14 @@ def points(daq_type, positions, n=1, delay=2.5, reference=None):
     )
 
 
-def degauss():
-    return Action(ActionOpcode.DG, sample_id="S1", purpose="Degauss Z", axis=Axis.Z, value=20.0,
-                  parameters={"treatment_type": "Degauss Z"})
+def degauss(kind=TreatmentType.DEGAUSS_Z, axis=Axis.Z, mt=20.0):
+    return Action(ActionOpcode.DG, sample_id="S1", purpose=kind.value, axis=axis, value=mt,
+                  parameters={"treatment_type": kind.value})
+
+
+def arm(kind, axis, bias_g=1.0, mt=20.0):
+    return Action(ActionOpcode.ARM, sample_id="S1", purpose=kind.value, axis=axis, value=mt,
+                  parameters={"treatment_type": kind.value, "bias_field": bias_g})
 
 
 def scan_actions(n=1):
@@ -141,7 +164,7 @@ def scan_actions(n=1):
 
 
 class Rig:
-    def __init__(self, actions, *, daqs=None, driver=None, position=500, run_id="run-1"):
+    def __init__(self, actions, *, daqs=None, treatments=False, position=500, run_id="run-1", **driver):
         self.log = []
         self.track = LoggingSmc25.from_geometry(GEOMETRY, position=position)
         self.track.log = self.log
@@ -150,8 +173,9 @@ class Rig:
         self.controller.POLL_INTERVAL = 0.0005
         self.squid = FakeSquid(self.log, daqs) if daqs else FakeSquid(self.log)
         self.squid.open()
-        self.driver = driver
-        self.plan = prepare_hardware_run(actions, GEOMETRY, self.controller, run_id=run_id, treatment_driver=driver)
+        self.driver = treatment_driver(self.log, **driver) if treatments else None
+        self.plan = prepare_hardware_run(actions, GEOMETRY, self.controller, run_id=run_id,
+                                         treatment_driver=self.driver)
         self.authorization = RunAuthorization(self.track, self.confirm(self.plan))
         self.records = []
         self.ticks = count()
@@ -174,6 +198,9 @@ class Rig:
 
     def squid_commands(self):
         return [entry[1] for entry in self.log if entry[0] == "squid"]
+
+    def coil_commands(self, port="dg"):
+        return [entry[1] for entry in self.log if entry[0] == port]
 
 
 def steps_at(cm):
@@ -318,7 +345,7 @@ def test_unsupported_actions_and_missing_hooks_are_refused():
     with pytest.raises(RunPlanError, match="IRM is not supported"):
         prepare_hardware_run((Action(ActionOpcode.IRM, value=1.0),), GEOMETRY, controller, run_id="r")
 
-    rig = Rig((move(MoveTarget.HOME), degauss()), driver=FakeDriver([]))
+    rig = Rig((move(MoveTarget.HOME), degauss()), treatments=True)
     with pytest.raises(RunPlanError, match="per-treatment confirmation"):
         rig.executor()
     pause = Action(ActionOpcode.PAUSE, parameters={"offline": "IRM", "value": None})
@@ -468,61 +495,170 @@ def test_abort_mid_scan_stops_and_sends_nothing_more():
     assert not rig.authorization.active
 
 
-def test_abort_during_field_up_treatment_move_stops_track_then_ramps_down():
-    log = []
-    actions = (move(MoveTarget.HOME), degauss(), move(MoveTarget.UNLOAD))
-    rig = Rig(actions, driver=FakeDriver(log))
-    rig.log = log
-    rig.track.log = log
-    rig.squid.log = log
-    stage_2 = steps_at(STATIONS[StationKind.DEGAUSS_STAGE_2])
-    executor = rig.executor(confirm_treatment=lambda action: "AF consent")
+# -- AF/ARM treatments (real SerialTreatmentDriver, fake DG/ARM controllers) ---------------
 
+
+def test_dg_xyz_interleaves_stage_moves_and_coil_frames_in_labview_order():
+    actions = (move(MoveTarget.HOME), degauss(TreatmentType.DEGAUSS_XYZ, Axis.XYZ, 40.0), move(MoveTarget.UNLOAD))
+    rig = Rig(actions, treatments=True)
+    asked = []
+
+    def confirm(plan):
+        asked.append(plan)
+        return "tester"
+
+    result = rig.executor(confirm_treatment=confirm).run()
+    assert result.state == "finished", result.error
+    assert result.safe_state_errors == ()
+    (plan,) = asked
+    assert isinstance(plan, TreatmentPlan) and plan.hardware and plan.treatment_type == "Degauss XYZ"
+    assert plan.digest[:12] in plan.describe()
+
+    s1, s2 = p_frame(STATIONS[StationKind.DEGAUSS_STAGE_1]), p_frame(STATIONS[StationKind.DEGAUSS_STAGE_2])
+    stage_moves = {("track", s1), ("track", s2)}
+    sequence = [entry[1] for entry in rig.log if entry in stage_moves or (entry[0] == "dg" and entry[1] != "DSS")]
+    # Treatment Array.vi: stage 1, then per axis set axis/amp, ramp up, field-up move to the
+    # other stage, ramp down.
+    assert sequence == [
+        s1, "DCC1", "DCA1797", "DERU", s2, "DERD",
+        "DCC2", "DCA1886", "DERU", s1, "DERD",
+        "DCC3", "DCA0632", "DERU", s2, "DERD",
+    ]
+    # Each field-up move follows the DSS poll that reported TRACKING.
+    for at in [i for i, entry in enumerate(rig.log) if entry in stage_moves][1:]:
+        assert [e for e in rig.log[:at] if e[0] == "dg"][-1] == ("dg", "DSS")
+    # The stage moves were in the run the operator confirmed once.
+    frames = rig.authorization.frames
+    assert s1.encode() + b"\r" in frames and s2.encode() + b"\r" in frames
+    assert any(line.startswith("Degauss stage #2 (DG): 60.00 cm") for line in rig.plan.motion.summary_lines())
+    assert "." not in rig.track_commands() and rig.coil_commands("arm") == []
+    assert rig.driver.transports[Subsystem.DG].state == "Z"
+
+
+def test_degauss_with_arm_is_one_plan_and_the_arm_action_is_skipped():
+    kind = TreatmentType.DEGAUSS_ARM_AXIAL
+    actions = (move(MoveTarget.HOME), degauss(kind, Axis.XYZ, 40.0), arm(kind, Axis.AXIAL, 2.0),
+               move(MoveTarget.UNLOAD))
+    rig = Rig(actions, treatments=True)
+    assert set(rig.plan.treatments) == {1} and dict(rig.plan.covered) == {2: 1}
+    asked, events = [], []
+    result = rig.executor(
+        confirm_treatment=lambda plan: asked.append(plan) or "tester", on_action=events.append,
+    ).run()
+    assert result.state == "finished", result.error
+    (plan,) = asked
+    assert plan.actions == actions[1:3]
+    assert [e["status"] for e in events if e["index"] == 2] == ["skipped"]
+    assert rig.coil_commands("arm") == ["ARMCAA", "ARMCF0200", "ARMSS", "ARMCF0000", "ARMSS"]
+    # The ARM bias is on only through the last AF pass.
+    log = rig.log
+    z_amp = log.index(("dg", "DCA0632"))
+    assert z_amp < log.index(("arm", "ARMCF0200")) < log.index(("dg", "DERU"), z_amp)
+    last_derd = max(i for i, e in enumerate(log) if e == ("dg", "DERD"))
+    assert last_derd < log.index(("arm", "ARMCF0000"))
+
+
+def test_stand_alone_arm_runs_its_plan():
+    actions = (move(MoveTarget.HOME), arm(TreatmentType.ARM_TRANSVERSE, Axis.TRANSVERSE, 0.5))
+    rig = Rig(actions, treatments=True)
+    result = rig.executor(confirm_treatment=lambda plan: "tester").run()
+    assert result.state == "finished", result.error
+    assert rig.coil_commands("arm") == ["ARMCAT", "ARMCF0050", "ARMSS", "ARMCF0000", "ARMSS"]
+    assert rig.coil_commands("dg") == []
+
+
+@pytest.mark.parametrize("answer", [None, ""])
+def test_declined_treatment_stops_the_run_before_any_coil_frame(answer):
+    rig = Rig((move(MoveTarget.HOME), degauss(), move(MoveTarget.UNLOAD)), treatments=True)
+    result = rig.executor(confirm_treatment=lambda plan: answer).run()
+    assert result.state == "aborted" and "declined" in result.error
+    # Only the Abort Subsystens safe-state frames (DERD, DSS, ARM 0 G) reach the coils.
+    assert rig.coil_commands("dg") == ["DERD", "DSS"]
+    assert rig.coil_commands("arm") == ["ARMCF0000"]
+    commands = rig.track_commands()
+    assert "." in commands
+    assert p_frame(STATIONS[StationKind.DEGAUSS_STAGE_1]) not in commands
+    assert p_frame(STATIONS[StationKind.LOAD_UNLOAD]) not in commands
+    assert rig.log.index(("track", ".")) < rig.log.index(("dg", "DERD"))
+    assert not rig.authorization.active
+
+
+def test_abort_during_field_up_move_stops_the_track_before_the_ramp_down():
+    rig = Rig((move(MoveTarget.HOME), degauss(), move(MoveTarget.UNLOAD)), treatments=True)
+    executor = rig.executor(confirm_treatment=lambda plan: "tester")
+    stage_2 = p_frame(STATIONS[StationKind.DEGAUSS_STAGE_2])
     original = rig.track.write
+    field_up = []
 
     def write(command, *, authorization=None):
-        if command == Cmd.absolute_move(encode_smc25_position(stage_2)):
-            rig.track.hook = lambda target: executor.abort()
+        if command == stage_2:
+            field_up.append(rig.driver.field_up_since is not None)
+            rig.track.hook = lambda target: executor.abort("operator STOP")
         return original(command, authorization=authorization)
 
     rig.track.write = write
     result = executor.run()
-    assert result.state == "aborted"
+    assert result.state == "aborted" and result.error == "operator STOP"
+    assert field_up == [True]  # the AF field was up during this move
+    log = rig.log
+    move_at = log.index(("track", stage_2))
     abort_at = log.index(("track", "."))
-    assert log.index(("safe_state",)) == abort_at + 1
-    assert ("coil", "ramp up", "AF consent") in log[:abort_at]
-    assert ("coil", "ramp down", "AF consent") not in log
+    derd = log.index(("dg", "DERD"))
+    assert log.index(("dg", "DERU")) < move_at < abort_at < derd
+    assert log[derd + 1] == ("dg", "DSS")
+    assert not [e for e in log[move_at:abort_at] if e[0] == "dg"]
+    assert "DCC" not in "".join(rig.coil_commands("dg")[rig.coil_commands("dg").index("DERD"):])
     assert p_frame(STATIONS[StationKind.LOAD_UNLOAD]) not in rig.track_commands()
+    assert not rig.authorization.active
 
 
-def test_treatment_runs_coil_steps_and_stage_moves_under_the_run_authorization():
-    log = []
+def test_safe_state_manual_steps_reach_the_operator():
+    # Simulation driver with the inferred (uncommissioned) ARM encoding and a silent
+    # degausser: the safe state cannot zero either, so it asks for the manual steps.
+    rig = Rig((move(MoveTarget.HOME), degauss(), move(MoveTarget.UNLOAD)), treatments=True,
+              calibration=TreatmentCalibration(), hardware=False, silent=True)
+    result = rig.executor(confirm_treatment=lambda plan: None).run()
+    assert result.state == "aborted"
+    assert any("ARM Manual Off" in error for error in result.safe_state_errors)
+    assert any("CREST AUDIO" in error for error in result.safe_state_errors)
+    assert len(result.safe_state_errors) == len(set(result.safe_state_errors))
+
+
+def test_wait_timeout_goes_to_the_operator_and_defaults_to_stop():
     actions = (move(MoveTarget.HOME), degauss(), move(MoveTarget.UNLOAD))
-    rig = Rig(actions, driver=FakeDriver(log))
-    rig.track.log = log
-    asked = []
-    result = rig.executor(confirm_treatment=lambda action: asked.append(action.purpose) or "AF consent").run()
+    rig = Rig(actions, treatments=True, never_track=True)
+    result = rig.executor(confirm_treatment=lambda plan: "tester").run()
+    assert result.state == "failed" and "6406" in result.error
+    assert p_frame(STATIONS[StationKind.DEGAUSS_STAGE_2]) not in rig.track_commands()  # never moved field-up
+
+    rig = Rig(actions, treatments=True, never_track=True)
+    seen = []
+    result = rig.executor(confirm_treatment=lambda plan: "tester",
+                          on_wait_timeout=lambda timeout: seen.append(timeout) or True).run()
     assert result.state == "finished", result.error
-    assert asked == ["Degauss Z"]
-    stage_1 = log.index(("track", p_frame(STATIONS[StationKind.DEGAUSS_STAGE_1])))
-    ramp_up = log.index(("coil", "ramp up", "AF consent"))
-    stage_2 = log.index(("track", p_frame(STATIONS[StationKind.DEGAUSS_STAGE_2])))
-    ramp_down = log.index(("coil", "ramp down", "AF consent"))
-    assert stage_1 < ramp_up < stage_2 < ramp_down
-    assert ("safe_state",) not in log
-    labels = rig.plan.motion.summary_lines()
-    assert any(line.startswith("Degauss stage #2 (DG): 60.00 cm") for line in labels)
+    assert seen[0].target == "tracking" and "TRACK indicator" in seen[0].message
 
 
-def test_declined_treatment_stops_the_run_safely():
+def test_uncommissioned_driver_on_hardware_refuses_the_run_up_front():
     log = []
-    rig = Rig((move(MoveTarget.HOME), degauss()), driver=FakeDriver(log))
-    rig.track.log = log
-    result = rig.executor(confirm_treatment=lambda action: False).run()
-    assert result.state == "aborted" and "declined" in result.error
-    assert not [entry for entry in log if entry[0] == "coil"]
-    assert ("safe_state",) in log and ("track", ".") in log
-    assert p_frame(STATIONS[StationKind.DEGAUSS_STAGE_1]) not in [e[1] for e in log if e[0] == "track"]
+    track = LoggingSmc25.from_geometry(GEOMETRY)
+    track.log = log
+    track.open()
+    controller = TrackController(track)
+    driver = treatment_driver(log, TreatmentCalibration(), hardware=True)
+    assert isinstance(driver, TreatmentDriver)
+    with pytest.raises(RunPlanError, match=r"action 2 .*refused on hardware until commissioned"):
+        prepare_hardware_run((move(MoveTarget.HOME), degauss()), GEOMETRY, controller, run_id="r",
+                             treatment_driver=driver)
+    assert log == [] and track.writes == ()
+
+
+def test_simulation_plans_cannot_run_on_a_hardware_driver():
+    rig = Rig((move(MoveTarget.HOME), degauss()), treatments=True, hardware=False)
+    rig.driver = treatment_driver(rig.log, hardware=True)
+    with pytest.raises(RunPlanError, match="different mode"):
+        rig.executor(confirm_treatment=lambda plan: "tester")
+    assert rig.log == []
 
 
 def test_pause_waits_for_resume_and_records_the_offline_treatment():
